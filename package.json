@@ -1,0 +1,24 @@
+{
+  "name": "qtatie",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Qtatie (قطة) — split the monthly costs of a shared place.",
+  "scripts": {
+    "test": "node --test tests/money.test.mjs",
+    "test:api": "node tests/api.smoke.mjs && node tests/api.features.mjs",
+    "icons": "node tools/make-icons.mjs",
+    "db:local": "npx -y wrangler@4 d1 migrations apply qtatie --local",
+    "dev": "npx -y wrangler@4 dev --port 8787",
+    "dev:demo": "npx -y wrangler@4 dev --port 8787 --persist-to %LOCALAPPDATA%/qtatie-devdata",
+    "db:remote": "npx -y wrangler@4 d1 migrations apply qtatie --remote",
+    "deploy": "npm test && npm run backup && npx -y wrangler@4 d1 migrations apply qtatie --remote && npx -y wrangler@4 deploy && npm run health",
+    "backup": "node tools/backup.mjs",
+    "backup:local": "node tools/backup.mjs --local",
+    "health": "node tests/prod.health.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
