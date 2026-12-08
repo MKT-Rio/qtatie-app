@@ -4,7 +4,7 @@ Runs on Cloudflare Workers + D1. The free tier is
 enough to start (D1: 5M row reads + 100K writes per day; enforced since
 1 Sep 2026 — the app polls a single `rev` row to stay well under it).
 
-**Live:** https://qtatie.m-althawani.workers.dev
+**Live:** https://qtatie.pages.dev
 
 ## One-time setup
 

@@ -2,7 +2,7 @@
 
 **Split the monthly costs of any shared place — an istiraha, a flat, an office — without the awkwardness.**
 
-### 👉 [Try it now — qtatie.m-althawani.workers.dev](https://qtatie.m-althawani.workers.dev)
+### 👉 [Try it now — qtatie.pages.dev](https://qtatie.pages.dev)
 Free, no download, no email or phone number. Open it on your phone and tap "Add to Home Screen".
 
 <div dir="rtl">
@@ -67,4 +67,4 @@ One money engine (`public/js/shared/money.js`) runs on both the server and the p
 the numbers can never disagree. Money is stored as integer halalas; every group mutation
 goes through a single op dispatcher that decides whether it applies now or waits for an admin.
 
-Status: **v0.1.3** — live at https://qtatie.m-althawani.workers.dev
+Status: **v0.1.3** — live at https://qtatie.pages.dev

@@ -38,7 +38,7 @@ if (local) {
   if (!key) fail('QTATIE_BACKUP_KEY is not set (the key in the weekly backup task\'s environment)');
   let res;
   try {
-    res = await fetch('https://qtatie.m-althawani.workers.dev/api/admin/backup', { headers: { Authorization: 'Bearer ' + key } });
+    res = await fetch('https://qtatie.pages.dev/api/admin/backup', { headers: { Authorization: 'Bearer ' + key } });
   } catch (e) { fail('could not reach the Worker — ' + e.message); }
   if (res.status !== 200) fail(`backup endpoint answered ${res.status} (401 = wrong key, 404 = not deployed)`);
   const want = Number(res.headers.get('x-qtatie-rows'));

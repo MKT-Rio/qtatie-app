@@ -1,7 +1,7 @@
 // Read-only check against the live site. Creates nothing, deletes nothing.
 //   node tests/prod.health.mjs
 
-const BASE = process.env.BASE || 'https://qtatie.m-althawani.workers.dev';
+const BASE = process.env.BASE || 'https://qtatie.pages.dev';
 let bad = 0;
 const ok = (name, cond, extra = "") => { console.log(`  ${cond ? "✔" : "✖"} ${name}${extra ? " — " + extra : ""}`); if (!cond) bad++; };
 

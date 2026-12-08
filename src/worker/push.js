@@ -11,7 +11,7 @@ import { requireUser } from './auth.js';
 import { CURRENCIES } from '../../public/js/shared/money.js';
 
 const enc = new TextEncoder();
-const SUBJECT = 'https://qtatie.m-althawani.workers.dev';
+const SUBJECT = 'https://qtatie.pages.dev';
 const MAX_FAILS = 3;                 // after this many hard failures a subscription is skipped
 
 export const b64u = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
