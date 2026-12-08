@@ -2,6 +2,15 @@
 
 **Split the monthly costs of any shared place — an istiraha, a flat, an office — without the awkwardness.**
 
+### 👉 [Try it now — qtatie.m-althawani.workers.dev](https://qtatie.m-althawani.workers.dev)
+Free, no download, no email or phone number. Open it on your phone and tap "Add to Home Screen".
+
+<div dir="rtl">
+
+**قسّم مصاريف الاستراحة أو الشقة أو المكتب بدون إحراج.** كم عليّ؟ مين ما دفع؟ وش نحتاج نشتري؟ — قطاتي يجاوب. مجاني، بدون تحميل، بدون رقم جوال أو إيميل.
+
+</div>
+
 Qtatie answers the three questions a shared place argues about every month:
 **how much do I owe, who hasn't paid, and what do we still need to buy?**
 
