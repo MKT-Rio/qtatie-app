@@ -94,6 +94,10 @@ export function joinView() {
     return `<main class="page center-page">${cat('ok', 110)}<div class="big-emoji">${esc(g.emoji)}</div><h2>${esc(g.name)}</h2>
       <p class="muted">${t('request_sent')}</p><a class="btn primary" href="/" data-link>${t('my_groups')}</a></main>`;
   }
+  if (g.closed) {
+    return `<main class="page center-page">${cat('sleepy', 110)}<div class="big-emoji">${esc(g.emoji)}</div><h2 dir="${dirOf(g.name)}">${esc(g.name)}</h2>
+      <p class="muted">🏁 ${t('join_closed')}</p><a class="btn primary" href="/" data-link>${t('my_groups')}</a></main>`;
+  }
   const claimable = joinInfo.claimable || [];
   return `
   <main class="page">
@@ -209,7 +213,7 @@ export function publicView() {
   <main class="page">
     <div class="top-right"><button class="chip" data-act="toggle-lang">${t('lang_toggle')}</button></div>
     <div class="center"><div class="big-emoji xl">${esc(p.group.emoji)}</div><h1>${esc(p.group.name)}</h1>
-      <p class="muted">${fcycle(p.group.cycle, p.group.cycle_day)} · ${fdate(p.group.range.start)} – ${fdate(p.group.range.end)}</p>
+      ${p.group.period === 'once' ? '' : `<p class="muted">${fcycle(p.group.cycle, p.group.cycle_day)} · ${fdate(p.group.range.start)} – ${fdate(p.group.range.end)}</p>`}
       <span class="chip soft">👀 ${t('public_note')}</span></div>
     <section class="card">
       <div class="stat-row"><div><div class="muted small">${t('total')}</div><div class="h2">${money(p.total, cur)}</div></div>

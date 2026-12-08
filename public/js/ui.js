@@ -48,10 +48,30 @@ export const inputAmount = (amount, cur) => (amount ? String(fromMinor(amount, c
 
 const locale = () => (getLang() === 'ar' ? 'ar-SA-u-ca-gregory-nu-latn' : 'en-GB');
 
+export const hijriOn = () => { try { return localStorage.getItem('qtatie:hijri') === '1'; } catch { return false; } };
+export const setHijri = on => { try { localStorage.setItem('qtatie:hijri', on ? '1' : '0'); } catch {} };
+
 export function fdate(ymd, opts = { day: 'numeric', month: 'short' }) {
   if (!ymd) return '';
   const [y, m, d] = ymd.split('-').map(Number);
-  return new Intl.DateTimeFormat(locale(), { ...opts, timeZone: 'UTC' }).format(new Date(Date.UTC(y, m - 1, d)));
+  const o = { ...opts, timeZone: 'UTC' };
+  if (hijriOn()) o.calendar = 'islamic-umalqura';
+  return new Intl.DateTimeFormat(locale(), o).format(new Date(Date.UTC(y, m - 1, d)));
+}
+
+/**
+ * <option>s for "the group starts in": `back` cycles before `current` up to
+ * `ahead` after, newest first, each named like the month header.
+ */
+export function startOptions(current, cycleDay, selected, back = 12, ahead = 3) {
+  const out = [];
+  for (let i = ahead; i >= -back; i--) {
+    const c = shiftCycle(current, i);
+    const tag = i === 0 ? ` · ${t('this_month')}` : '';
+    out.push(`<option value="${c}" ${c === selected ? 'selected' : ''}>${esc(fcycle(c, cycleDay))}${tag}</option>`);
+  }
+  if (selected && !out.some(o => o.includes(`value="${selected}"`))) out.push(`<option value="${selected}" selected>${esc(fcycle(selected, cycleDay))}</option>`);
+  return out.join('');
 }
 
 /** Cycle name. A cycle keyed by its start month is named after the month it ends in when it starts after the 1st. */
@@ -82,7 +102,7 @@ export const catOf = (group, key) => {
   const c = catMetaRaw(group, key);
   return { ...c, label: catLabel(c) };
 };
-export const KIND_EMOJI = { istiraha: '🏕️', apartment: '🏠', office: '💼', family: '👨‍👩‍👧', other: '✨' };
+export const KIND_EMOJI = { istiraha: '🏕️', apartment: '🏠', office: '💼', family: '👨‍👩‍👧', trip: '✈️', project: '🧩', other: '✨' };
 export const FACES = [
   '🙂', '😎', '🤠', '🧔', '👳', '🧕', '👩', '👴',
   '🦁', '🐯', '🐱', '🐈‍⬛', '🦊', '🐼', '🐻', '🐨',

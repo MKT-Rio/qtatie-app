@@ -73,6 +73,17 @@ Setup rebuilt around what people actually know on day one: headcount (seats crea
 bill rhythm (monthly → yearly), amount basis (whole period / per month / per day), editable expense types,
 and a live "≈ X each per month" figure while filling the form.
 
+**v0.1.2 — 2026-11-01**
+Complete a group (read-only, final summary, reopen). Trip/project mode (one period). Foreign-currency
+expenses with a typed rate. Receipt photos (D1, compressed in the browser). Web Push reminders and admin
+alerts (no third party). Statement as image/PDF. Invite QR. Completed groups folded on home.
+
+**v0.1.3 — 2026-11-25**
+Pick the month a group starts in (create form and settings): earlier back-posts the recurring bills,
+later retires them. Month navigation stops at the start. Opening balances per member. Trip dates.
+Away for a month (no share of that month's bills). Hijri date display (per device). Treasurer's cash
+report for pool groups. New-month banner + admin push to send the summary. Restore deletes (7 days).
+
 **v0.2 — before inviting real users**
 - Deploy to Cloudflare + custom domain; privacy policy + terms pages (Arabic + English).
 - **Passkeys** as an optional "secure my account" step (no third party; Workers Web Crypto).

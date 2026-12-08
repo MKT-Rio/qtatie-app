@@ -7,7 +7,7 @@
   "description": "Qtatie (قطة) — split the monthly costs of a shared place.",
   "scripts": {
     "test": "node --test tests/money.test.mjs",
-    "test:api": "node tests/api.smoke.mjs && node tests/api.features.mjs",
+    "test:api": "node tests/api.smoke.mjs && node tests/api.features.mjs && node tests/api.close.mjs && node tests/api.trips.mjs && node tests/api.start.mjs && node tests/api.extras.mjs",
     "icons": "node tools/make-icons.mjs",
     "db:local": "npx -y wrangler@4 d1 migrations apply qtatie --local",
     "dev": "npx -y wrangler@4 dev --port 8787",

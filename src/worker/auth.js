@@ -63,16 +63,18 @@ export async function requireUser(env, request) {
 
 async function myGroups(env, userId) {
   const { results: groups } = await env.DB.prepare(
-    `SELECT g.id, g.name, g.emoji, g.kind, g.currency, g.rev, m.id AS member_id, m.role
+    // g.* rather than naming closed_at: works whether or not migration 0005 has run yet.
+    `SELECT g.*, m.id AS member_id, m.role
        FROM members m JOIN groups g ON g.id = m.group_id
       WHERE m.user_id = ? AND m.status = 'active' AND g.deleted_at IS NULL
       ORDER BY g.created_at`
   ).bind(userId).all();
+  const list = groups.map(g => ({ id: g.id, name: g.name, emoji: g.emoji, kind: g.kind, currency: g.currency, rev: g.rev, closed_at: g.closed_at || null, period: g.period || 'monthly', member_id: g.member_id, role: g.role }));
   const { results: pending } = await env.DB.prepare(
     `SELECT j.id, j.group_id, g.name, g.emoji FROM join_requests j JOIN groups g ON g.id = j.group_id
       WHERE j.user_id = ? AND j.status = 'pending' AND g.deleted_at IS NULL`
   ).bind(userId).all();
-  return { groups, pendingJoins: pending };
+  return { groups: list, pendingJoins: pending };
 }
 
 // ---------------------------------------------------------------------------

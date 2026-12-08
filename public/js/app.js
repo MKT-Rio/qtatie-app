@@ -1,8 +1,9 @@
 // Boot, render dispatch, event delegation, service worker.
 
-import { S, ACTIONS, setRenderer, setRouteHook, parseRoute, nav, render, restoreCache, loadMe, loadSnap, startPolling, showError, derive } from './core.js';
+import './safe-area.js';
+import { S, ACTIONS, setRenderer, setRouteHook, parseRoute, nav, render, restoreCache, loadMe, loadSnap, startPolling, showError, derive, orderedGroups } from './core.js';
 import { initLang, t } from './i18n.js';
-import { closeAllSheets, cat } from './ui.js';
+import { closeAllSheets, cat, openSheet } from './ui.js';
 import { play } from './sound.js';
 import { apply as applyCoat } from './theme.js';
 import { welcomeView, bindWelcome, joinView, refreshJoin, resetJoin, linkView, bindLink, publicView, loadPublic, signinView, doSignin, resetSignin } from './views/start.js';
@@ -26,7 +27,13 @@ function view() {
 setRenderer(() => {
   // Keep focus and scroll stable across re-renders.
   const y = window.scrollY;
-  app.innerHTML = view();
+  // A screen that throws must never leave the tap looking dead: show a way back.
+  try { app.innerHTML = view(); }
+  catch (err) {
+    console.error(err);
+    app.innerHTML = `<main class="page center-page">${cat('hungry', 110)}<h2>${t('err_generic')}</h2>
+      <a class="btn primary" href="/" data-link>${t('my_groups')}</a></main>`;
+  }
   window.scrollTo(0, y);
   bindWelcome();
   bindLink();
@@ -89,10 +96,57 @@ async function boot() {
   if (S.me || S.route.name === 'public') render();
   try { await loadMe(); } catch (e) { showError(e); }
   S.booted = true;
-  render();
-  await onRoute();
+  // A cold start lands on the first group; the ‹ button still goes to the list.
+  let opened = false;
+  try { opened = sessionStorage.getItem('qtatie:opened') === '1'; sessionStorage.setItem('qtatie:opened', '1'); } catch {}
+  if (!opened && S.me && S.route.name === 'home' && S.groups.length) nav('/g/' + orderedGroups()[0].id, { replace: true });
+  else { render(); await onRoute(); }
   startPolling();
+  nudgeRecovery();
 }
+
+/** Once every few days, ask people without a permanent sign-in code to make one.
+    Without it, opening the app from WhatsApp or a new phone looks like being
+    logged out, and people sign up again and end up as duplicate members. */
+function nudgeRecovery() {
+  if (!S.me || S.me.has_recovery || S.route.name === 'public' || S.route.name === 'join') return;
+  const KEY = 'qtatie:recovery-nudge';
+  let last = 0;
+  try { last = Number(localStorage.getItem(KEY)) || 0; } catch {}
+  if (Date.now() - last < 3 * 24 * 3600 * 1000) return;
+  try { localStorage.setItem(KEY, String(Date.now())); } catch {}
+  setTimeout(() => openSheet({
+    title: t('recovery_nudge_t'),
+    body: `<div class="center">${cat('sleepy', 90)}</div><p class="muted">${t('recovery_nudge_s')}</p>
+      <button class="btn primary block lg" data-close data-act="recovery-code">${t('recovery_create')}</button>
+      <button class="btn ghost block" data-close>${t('later')}</button>`,
+  }), 900);
+}
+
+// --- Swipe from either screen edge to go back -------------------------------
+// Home-screen web apps on iPhone have no Safari edge-swipe, so a group page had
+// no way back except the small button at the top.
+(() => {
+  let sx = 0, sy = 0, live = false;
+  const EDGE = 28;
+  document.addEventListener('touchstart', e => {
+    const p = e.touches[0];
+    live = e.touches.length === 1 && S.route.name !== 'home' && !document.body.classList.contains('no-scroll')
+      && (p.clientX <= EDGE || p.clientX >= innerWidth - EDGE);
+    sx = p.clientX; sy = p.clientY;
+  }, { passive: true });
+  document.addEventListener('touchend', e => {
+    if (!live) return;
+    live = false;
+    const p = e.changedTouches[0];
+    const dx = p.clientX - sx, dy = p.clientY - sy;
+    const inward = sx <= EDGE ? dx : -dx;
+    if (inward > 70 && Math.abs(dy) < 50) {
+      const back = S.route.name === 'group' || S.route.name === 'settings' ? '/' : null;
+      if (back) { play('tap'); nav(back); }
+    }
+  }, { passive: true });
+})();
 
 boot();
 

@@ -4,7 +4,7 @@ import { api, ApiError } from './api.js';
 import { t, errText, setLang } from './i18n.js';
 import { toast, confetti } from './ui.js';
 import { play } from './sound.js';
-import { cycleSummary, balances, settleUp, poolPlan, mood, streaks, withdrawableFrom, POOL } from './shared/money.js';
+import { cycleSummary, lifetimeSummary, balances, settleUp, poolPlan, mood, streaks, withdrawableFrom, poolCash, POOL } from './shared/money.js';
 
 export const S = {
   me: null,            // { id, name, emoji, lang }
@@ -85,6 +85,27 @@ export async function loadMe() {
     if (e.code === 'offline') S.offline = true;
     else throw e;
   }
+}
+
+// The order of my groups is a per-device preference (no schema change): a list of ids.
+export function orderedGroups() {
+  const order = cacheGet('order') || [];
+  const rank = id => { const i = order.indexOf(id); return i < 0 ? order.length : i; };
+  return S.groups.map((g, i) => [g, i]).sort((a, b) => rank(a[0].id) - rank(b[0].id) || a[1] - b[1]).map(x => x[0]);
+}
+
+export function moveGroup(id, delta) {
+  const list = orderedGroups();
+  const ids = list.map(g => g.id);
+  const i = ids.indexOf(id);
+  if (i < 0) return;
+  // Active and completed groups are listed in separate sections: step over the other kind.
+  const done = !!list[i].closed_at;
+  let j = i + delta;
+  while (j >= 0 && j < ids.length && !!list[j].closed_at !== done) j += delta;
+  if (j < 0 || j >= ids.length) return;
+  [ids[i], ids[j]] = [ids[j], ids[i]];
+  cacheSet('order', ids);
 }
 
 export function clearLocal() {
@@ -184,7 +205,8 @@ const DERIVED = new Map();
 
 export function viewCycle(gid) {
   const snap = S.snaps[gid];
-  return S.cycle[gid] || snap?.group.current_cycle;
+  // A completed group opens on the month it was closed in.
+  return S.cycle[gid] || snap?.group.closed_cycle || snap?.group.current_cycle;
 }
 
 export function derive(gid) {
@@ -198,6 +220,7 @@ export function derive(gid) {
   const data = { members: snap.members, expenses: snap.expenses, payments: snap.payments };
   const summary = cycleSummary(data, cycle);
   const net = balances(data);
+  const cash = poolCash(data);
   const memberById = Object.fromEntries(snap.members.map(m => [m.id, m]));
   const me = memberById[snap.me.member_id];
   const pending = snap.requests.filter(r => r.status === 'pending');
@@ -212,8 +235,13 @@ export function derive(gid) {
     mood: mood(summary),
     // Worked out once per change, not on every render.
     streakOf: streaks(data, snap.group.current_cycle),
-    withdrawableOf: id => snap.group.mode === 'pool' ? withdrawableFrom(net, id) : 0,
+    withdrawableOf: id => snap.group.mode === 'pool' ? withdrawableFrom(net, id, cash) : 0,
     cur: snap.group.currency,
+    closed: !!snap.group.closed_at,
+    // A trip or project: one period, no monthly cycles.
+    once: snap.group.period === 'once',
+    // All-time totals: a completed group's final statement, and a trip's running tally.
+    lifetime: snap.group.closed_at || snap.group.period === 'once' ? lifetimeSummary(data) : null,
   };
   DERIVED.set(gid, { key, value });
   return value;

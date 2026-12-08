@@ -21,7 +21,62 @@ export const CURRENCIES = {
   JOD: { minor: 3, ar: 'د.أ', en: 'JOD' },
   USD: { minor: 2, ar: '$', en: 'USD' },
   EUR: { minor: 2, ar: '€', en: 'EUR' },
+  // Travel currencies — mostly used as the "paid in" currency of a trip expense.
+  GBP: { minor: 2, ar: '£', en: 'GBP' },
+  TRY: { minor: 2, ar: '₺', en: 'TRY' },
+  CHF: { minor: 2, ar: 'CHF', en: 'CHF' },
+  MAD: { minor: 2, ar: 'د.م', en: 'MAD' },
+  GEL: { minor: 2, ar: '₾', en: 'GEL' },
+  AZN: { minor: 2, ar: '₼', en: 'AZN' },
+  MYR: { minor: 2, ar: 'RM', en: 'MYR' },
+  THB: { minor: 2, ar: '฿', en: 'THB' },
+  INR: { minor: 2, ar: '₹', en: 'INR' },
+  CNY: { minor: 2, ar: '¥', en: 'CNY' },
+  IDR: { minor: 0, ar: 'Rp', en: 'IDR' },
+  JPY: { minor: 0, ar: '¥', en: 'JPY' },
+  KRW: { minor: 0, ar: '₩', en: 'KRW' },
 };
+
+// ---------------------------------------------------------------------------
+// Foreign-currency expenses. A rate is typed once ("1 EUR = 4.05 SAR") and kept
+// as a decimal string; conversion is exact integer maths (BigInt), rounded half
+// up to the group currency's minor unit.
+// ---------------------------------------------------------------------------
+
+const RATE_RE = /^\d{1,9}(\.\d{1,8})?$/;
+
+/** "4,05" | "٤٫٠٥" | 4.05 → "4.05"; null when it isn't a usable rate. */
+export function normaliseRate(v) {
+  let s = typeof v === 'number' ? String(v) : typeof v === 'string' ? v : '';
+  s = s.replace(/[٠-٩]/g, d => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, d => String(d.charCodeAt(0) - 0x06F0))
+    .replace(/[٫,]/g, '.').replace(/\s/g, '').trim();
+  if (!RATE_RE.test(s)) return null;
+  s = s.replace(/^0+(?=\d)/, '').replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  return Number(s) > 0 ? s : null;
+}
+
+/** orig minor units of `from` × rate → minor units of `to`. NaN on bad input. */
+export function convertMinor(origMinor, from, rate, to) {
+  const r = normaliseRate(rate);
+  if (!r || !Number.isSafeInteger(origMinor) || origMinor < 0 || !CURRENCIES[from] || !CURRENCIES[to]) return NaN;
+  const [i, f = ''] = r.split('.');
+  const scale = 10n ** BigInt(f.length);
+  const rateN = BigInt(i + f);                     // rate × scale
+  const shift = CURRENCIES[to].minor - CURRENCIES[from].minor;
+  let num = BigInt(origMinor) * rateN, den = scale;
+  if (shift > 0) num *= 10n ** BigInt(shift); else if (shift < 0) den *= 10n ** BigInt(-shift);
+  const out = (num * 2n + den) / (den * 2n);       // round half up
+  return out > BigInt(Number.MAX_SAFE_INTEGER) ? NaN : Number(out);
+}
+
+/**
+ * Which cycle an entry dated `date` belongs to. A monthly group follows its
+ * cycle day; a one-off group (trip, project) has a single fixed cycle.
+ */
+export function cycleFor(group, date) {
+  return group.period === 'once' && group.fixed_cycle ? group.fixed_cycle : cycleOf(date, group.cycle_day);
+}
 
 export const MAX_AMOUNT = 1e12; // minor units — far above any real shared bill
 
@@ -266,6 +321,15 @@ export function applyPayment(net, p) {
   add(net, p.to_id || POOL, -p.amount);
 }
 
+/**
+ * Cash the pool actually holds: money paid in, less what it spent and paid
+ * out. Opening balances are debts and credits, not cash, so they stay out.
+ */
+export function poolCash({ expenses = [], payments = [] }, { upTo = null } = {}) {
+  const v = balances({ expenses, payments: payments.filter(p => p.method !== 'opening') }, { upTo })[POOL] || 0;
+  return v ? -v : 0;
+}
+
 export function balances({ expenses = [], payments = [] }, { upTo = null } = {}) {
   const net = {};
   const lim = upTo ? cycleIndex(upTo) : Infinity;
@@ -289,12 +353,13 @@ export function isWithdrawal(p) {
  * `exclude` leaves one payment out, so editing a withdrawal can re-check it.
  */
 export function withdrawable({ expenses = [], payments = [] }, memberId, { exclude = null } = {}) {
-  return withdrawableFrom(balances({ expenses, payments: exclude ? payments.filter(p => p.id !== exclude) : payments }), memberId);
+  const data = { expenses, payments: exclude ? payments.filter(p => p.id !== exclude) : payments };
+  return withdrawableFrom(balances(data), memberId, poolCash(data));
 }
 
 /** Same limit, from balances already worked out (the browser has them per render). */
-export function withdrawableFrom(net, memberId) {
-  return Math.max(0, Math.min(net[memberId] || 0, -(net[POOL] || 0)));
+export function withdrawableFrom(net, memberId, cash = -(net[POOL] || 0)) {
+  return Math.max(0, Math.min(net[memberId] || 0, cash));
 }
 
 /**
@@ -358,7 +423,8 @@ export function cycleSummary({ members = [], expenses = [], payments = [] }, cyc
     poolSpent,
     poolIn,
     poolOut,
-    poolCash: -(all[POOL] || 0),
+    poolCash: poolCash({ expenses, payments }, { upTo: cycle }),
+    poolCashOpen: poolCash({ expenses, payments }, { upTo: shiftCycle(cycle, -1) }),
     outstanding: rows.reduce((s, r) => s + r.due, 0),
     target: rows.reduce((s, r) => s + r.toPay, 0),
     collected: rows.reduce((s, r) => s + Math.min(r.paid, r.toPay), 0),
@@ -366,6 +432,57 @@ export function cycleSummary({ members = [], expenses = [], payments = [] }, cyc
     byId: Object.fromEntries(rows.map(r => [r.id, r])),
     expenses: cycleExpenses,
     payments: cyclePayments,
+  };
+}
+
+/**
+ * The whole life of a group in one view — used for a completed group's final
+ * statement. Same row shape as cycleSummary (charges/paid/received/closing,
+ * due/credit/status) but over every cycle, so `closing` equals the member's
+ * all-time balance from balances().
+ */
+export function lifetimeSummary({ members = [], expenses = [], payments = [] }) {
+  const charges = {}, paid = {}, received = {};
+  let total = 0, first = null, last = null;
+  const seen = d => { if (!d) return; if (!first || d < first) first = d; if (!last || d > last) last = d; };
+  const live = [];
+  for (const e of expenses) {
+    if (e.deleted_at) continue;
+    live.push(e);
+    total += e.amount;
+    seen(e.date);
+    const payer = e.paid_by || POOL;
+    if (payer !== POOL) add(paid, payer, e.amount);
+    const sh = sharesOf(e.amount, e.split);
+    for (const id in sh) add(charges, id, sh[id]);
+  }
+  const opening = {};
+  for (const p of payments) {
+    if (p.deleted_at) continue;
+    const from = p.from_id || POOL, to = p.to_id || POOL;
+    if (p.method === 'opening') { add(opening, from, p.amount); add(opening, to, -p.amount); continue; }
+    seen(p.date);
+    if (from !== POOL) add(paid, from, p.amount);
+    if (to !== POOL) add(received, to, p.amount);
+  }
+  const net = balances({ expenses, payments });
+  const rows = members.map(m => {
+    const c = charges[m.id] || 0, pd = paid[m.id] || 0, r = received[m.id] || 0;
+    const closing = net[m.id] || 0;
+    let status = 'settled';
+    if (closing < 0) status = pd > 0 ? 'partial' : 'owes';
+    else if (closing > 0) status = 'credit';
+    else if (!c && !pd && !r && !opening[m.id]) status = 'none';
+    return { id: m.id, opening: opening[m.id] || 0, charges: c, paid: pd, received: r, closing, due: Math.max(0, -closing), credit: Math.max(0, closing), status };
+  });
+  return {
+    total, first, last,
+    poolCash: poolCash({ expenses, payments }),
+    outstanding: rows.reduce((s, r) => s + r.due, 0),
+    rows,
+    byId: Object.fromEntries(rows.map(r => [r.id, r])),
+    byCategory: byCategory(live),
+    net,
   };
 }
 

@@ -17,6 +17,14 @@ Paste that `database_id` into `wrangler.jsonc`, replacing the existing one.
 
 ## Every deploy
 
+**Code changes:** the live app deploys with Cloudflare Workers Builds on every push to
+`main`: it runs `npm test`, then `npx wrangler deploy`. Failing tests = no deploy. It does **not** back up and does **not**
+apply migrations.
+
+**Database changes (a new file in `migrations/`):** never through a push alone — run the
+full script below from a machine that can back up first, *before* pushing code that needs
+the new schema.
+
 ```bash
 npm run deploy
 ```
@@ -41,6 +49,8 @@ then add to `wrangler.jsonc`:
 and `npm run deploy` — the certificate is issued automatically and the workers.dev URL keeps working.
 Invite and share links use `location.origin`, so they follow the new domain with no code change.
 
+As of 2026-09-12 `qtatie.com` (~$10.44/yr) and `qtatie.app` (~$14.18/yr) were both unregistered.
+
 ## Backups & recovery
 
 Three layers, in order of how fast they save you:
@@ -61,32 +71,26 @@ npx wrangler@4 d1 execute qtatie --remote --json --command "SELECT name FROM gro
 
 This has already been used once to recover a group after live rows were deleted by mistake.
 
-### 2. `.sql` dumps in `backups/` — kept forever (keep the folder somewhere synced/offsite)
-```bash
-npm run backup          # production → backups/qtatie-<timestamp>.sql
-npm run backup:local    # the dev database
-```
-Runs automatically as the first step of `npm run deploy`, and refuses to report
-success unless the dump really contains tables (exit 2 warns loudly on an empty DB).
-`backups/STATUS.txt` is the log of every successful run. Nothing in `backups/` is ever
-pruned — the files are ~13 KB.
+### 2. One backup route: `GET /api/admin/backup`
+Every production backup — weekly, manual and pre-deploy — goes through the same
+read-only Worker endpoint (`src/worker/backup.js`). It returns schema + data as SQL,
+never the login tables (`sessions`, `link_codes`), and needs the bearer key whose
+SHA-256 you set as `BACKUP_KEY_SHA256` (in `wrangler.jsonc` vars). Without it the route returns 404.
 
-To restore a dump into an empty database:
+- **Weekly, automatic:** any scheduler can download it, test-restore it into SQLite, and
+  store it offsite. It needs the key in a secret such as `QTATIE_BACKUP_KEY`.
+- **Manual / before `npm run deploy`:** `QTATIE_BACKUP_KEY=… npm run backup` writes
+  `backups/qtatie-<timestamp>.sql` and checks the row count against the endpoint's header.
+- `npm run backup:local` still exports the dev database with wrangler.
+
+Not in the dump: `sessions`, `link_codes`, `receipts` (photos — too large), `push_subs`,
+`push_log`, `app_keys` (the VAPID key; if lost, the server makes a new one and every
+device has to turn notifications on again). D1 Time Travel covers all of them for 30 days.
+
+Nothing in `backups/` is ever pruned. To restore a dump into an empty database:
 ```bash
 npx wrangler@4 d1 execute qtatie --remote --file=backups/qtatie-<timestamp>.sql
 ```
-
-### 3. Scheduled daily backup — ⚠️ not working via Windows Task Scheduler
-A Windows scheduled task was tried and **disabled again**:
-wrangler crashes with `0xC0000409` under Task Scheduler no matter how it is launched
-(cmd, conhost, Git Bash, stdin redirected). A backup that fails silently is worse than
-none, so it stays off until one of these replaces it:
-
-- **Best:** enable R2 once in the dashboard (free tier), then the Worker cron that already
-  runs daily can write a snapshot to a bucket — no PC involved, no secrets on disk.
-- Or: a key-protected export endpoint on the Worker that a plain `fetch` can pull daily.
-
-Until then: Time Travel covers the last 30 days automatically, and every deploy writes a dump.
 
 ## Never delete production data
 

@@ -5,9 +5,12 @@
 // state and applied exactly as if the admin had made it.
 
 import { json, bad, forbidden, notFound, newId, humanCode, token, now, str, emoji, oneOf, int, ymd, cycleKey, url, sha256, ID_RE } from './util.js';
-import { loadCtx, billExpenseStmt, currentCycle, catKeys } from './groups.js';
-import { POOL, CURRENCIES, cycleOf, resolveSplit, validateSplit, isAmount, billDueIn, cycleIndex, billPeriodAmount, isWithdrawal, withdrawable } from '../../public/js/shared/money.js';
+import { loadCtx, billExpenseStmt, currentCycle, catKeys, checkStart, startOf, presentIn } from './groups.js';
+import { POOL, CURRENCIES, cycleOf, cycleFor, convertMinor, normaliseRate, todayIn, shiftCycle, resolveSplit, validateSplit, isAmount, billDueIn, cycleIndex, billPeriodAmount, isWithdrawal, withdrawable, cycleRange } from '../../public/js/shared/money.js';
 import { normaliseCategories, categoriesOf } from '../../public/js/shared/categories.js';
+import { notifyUsers, pushText, fmtMoney } from './push.js';
+
+export const RECEIPT_MAX = 600 * 1024;   // bytes, after the browser has compressed the photo
 
 const parse = s => { try { return JSON.parse(s); } catch { return null; } };
 
@@ -74,18 +77,35 @@ const memberName = (ctx, id) => id === POOL ? POOL : (ctx.members.find(m => m.id
 //   apply:    (ctx, payload, actor) → { stmts, log, result }
 // ---------------------------------------------------------------------------
 
+/**
+ * Paid in another currency: the server converts with the same money.js the
+ * browser used, so the stored amount (group currency) is authoritative.
+ */
+function fxFields(ctx, d) {
+  if (!d.orig_currency || d.orig_currency === ctx.group.currency) return { amount: amountOf(d.amount), orig_amount: null, orig_currency: null, fx_rate: null };
+  const cur = oneOf(d.orig_currency, Object.keys(CURRENCIES), 'currency');
+  const orig = amountOf(d.orig_amount, 'orig_amount');
+  const rate = normaliseRate(d.fx_rate);
+  if (!rate) throw bad('fx_rate_invalid');
+  const amount = convertMinor(orig, cur, rate, ctx.group.currency);
+  if (!isAmount(amount)) throw bad('amount_invalid');
+  return { amount, orig_amount: orig, orig_currency: cur, fx_rate: rate };
+}
+
 function expenseFields(ctx, d) {
-  const amount = amountOf(d.amount);
+  const fx = fxFields(ctx, d);
+  const amount = fx.amount;
   const date = ymd(d.date);
   return {
     title: str(d.title, { max: 80, field: 'title' }),
     category: catKeys(ctx.group).has(d.category) ? d.category : 'other',
     amount,
     date,
-    cycle: cycleOf(date, ctx.group.cycle_day),
+    cycle: cycleFor(ctx.group, date),
     paid_by: account(ctx, d.paid_by ?? POOL, 'paid_by'),
     split: splitFor(ctx, amount, d.split),
     note: str(d.note, { max: 300, field: 'note', optional: true }),
+    orig_amount: fx.orig_amount, orig_currency: fx.orig_currency, fx_rate: fx.fx_rate,
   };
 }
 
@@ -96,7 +116,7 @@ function paymentFields(ctx, d) {
     to_id: account(ctx, d.to_id ?? POOL, 'to'),
     amount: amountOf(d.amount),
     date,
-    cycle: cycleOf(date, ctx.group.cycle_day),
+    cycle: cycleFor(ctx.group, date),
     method: ['transfer', 'cash', 'other'].includes(d.method) ? d.method : 'transfer',
     note: str(d.note, { max: 300, field: 'note', optional: true }),
   };
@@ -113,9 +133,9 @@ const OPS = {
       const t = now();
       return {
         stmts: [ctx.db.prepare(
-          `INSERT OR IGNORE INTO expenses (id, group_id, title, category, amount, date, cycle, paid_by, split, note, created_by, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
-        ).bind(p.id, ctx.group.id, p.title, p.category, p.amount, p.date, p.cycle, p.paid_by, JSON.stringify(p.split), p.note, actor, t, t)],
+          `INSERT OR IGNORE INTO expenses (id, group_id, title, category, amount, date, cycle, paid_by, split, note, created_by, created_at, updated_at, orig_amount, orig_currency, fx_rate)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        ).bind(p.id, ctx.group.id, p.title, p.category, p.amount, p.date, p.cycle, p.paid_by, JSON.stringify(p.split), p.note, actor, t, t, p.orig_amount ?? null, p.orig_currency ?? null, p.fx_rate ?? null)],
         log: { title: p.title, amount: p.amount, paid_by: memberName(ctx, p.paid_by) },
         result: { id: p.id },
       };
@@ -128,8 +148,8 @@ const OPS = {
       const prev = await row(ctx, 'expenses', p.id);
       return {
         stmts: [ctx.db.prepare(
-          `UPDATE expenses SET title=?, category=?, amount=?, date=?, cycle=?, paid_by=?, split=?, note=?, estimated=0, updated_at=? WHERE id=? AND group_id=?`
-        ).bind(p.title, p.category, p.amount, p.date, p.cycle, p.paid_by, JSON.stringify(p.split), p.note, now(), p.id, ctx.group.id)],
+          `UPDATE expenses SET title=?, category=?, amount=?, date=?, cycle=?, paid_by=?, split=?, note=?, orig_amount=?, orig_currency=?, fx_rate=?, estimated=0, updated_at=? WHERE id=? AND group_id=?`
+        ).bind(p.title, p.category, p.amount, p.date, p.cycle, p.paid_by, JSON.stringify(p.split), p.note, p.orig_amount ?? null, p.orig_currency ?? null, p.fx_rate ?? null, now(), p.id, ctx.group.id)],
         log: { title: p.title, amount: p.amount, before: prev.amount },
       };
     },
@@ -181,7 +201,8 @@ const OPS = {
   'payment.edit': {
     role: 'member', approval: true, owned: 'payments',
     validate: async (ctx, d) => {
-      await row(ctx, 'payments', d.id);
+      const was = await row(ctx, 'payments', d.id);
+      if (was.method === 'opening') throw bad('opening_locked');
       const p = { id: d.id, ...paymentFields(ctx, d) };
       // Editing a withdrawal can't lift it past what the member may take out.
       if (!ctx.isAdmin && isWithdrawal(p)) await checkWithdrawal(ctx, p.to_id, p.amount, p.id);
@@ -496,7 +517,17 @@ const OPS = {
         join_approval: d.join_approval !== undefined ? (d.join_approval ? 1 : 0) : g.join_approval,
         treasurer_id: d.treasurer_id !== undefined ? (d.treasurer_id ? account(ctx, d.treasurer_id, 'treasurer') : null) : g.treasurer_id,
         currency: g.currency,
+        period: d.period !== undefined ? oneOf(d.period, ['monthly', 'once'], 'period') : (g.period || 'monthly'),
+        trip_start: d.trip_start !== undefined ? (d.trip_start ? ymd(d.trip_start, 'trip_start') : null) : (g.trip_start || null),
+        trip_end: d.trip_end !== undefined ? (d.trip_end ? ymd(d.trip_end, 'trip_end') : null) : (g.trip_end || null),
       };
+      if (out.trip_start && out.trip_end && out.trip_end < out.trip_start) throw bad('trip_end_invalid');
+      if (out.period === 'once' && (g.period || 'monthly') !== 'once') {
+        // One period can't hold a bill that posts every month.
+        const b = await ctx.db.prepare(`SELECT (SELECT COUNT(*) FROM bills WHERE group_id=?1 AND deleted_at IS NULL AND active=1) AS live,
+          (SELECT COUNT(DISTINCT cycle) FROM expenses WHERE group_id=?1 AND bill_id IS NOT NULL) AS posted`).bind(g.id).first();
+        if (b.live || b.posted > 1) throw bad('period_has_bills');
+      }
       if (d.currency !== undefined && d.currency !== g.currency) {
         oneOf(d.currency, Object.keys(CURRENCIES), 'currency');
         const used = await ctx.db.prepare('SELECT (SELECT COUNT(*) FROM expenses WHERE group_id=?1) + (SELECT COUNT(*) FROM payments WHERE group_id=?1) + (SELECT COUNT(*) FROM bills WHERE group_id=?1) AS n').bind(g.id).first();
@@ -505,10 +536,154 @@ const OPS = {
       }
       return out;
     },
+    apply: async (ctx, p) => {
+      const g = ctx.group;
+      const stmts = [ctx.db.prepare('UPDATE groups SET name=?, emoji=?, cycle_day=?, mode=?, approval=?, join_approval=?, treasurer_id=?, currency=?, trip_start=?, trip_end=? WHERE id=?')
+        .bind(p.name, p.emoji, p.cycle_day, p.mode, p.approval, p.join_approval, p.treasurer_id, p.currency, p.trip_start ?? null, p.trip_end ?? null, g.id)];
+      if (p.period !== (g.period || 'monthly')) stmts.push(...await restampPeriod(ctx, p.period, p.cycle_day));
+      return { stmts, log: { name: p.name } };
+    },
+  },
+  // Move the month a monthly group starts in. Earlier: the recurring bills that
+  // began with the group now begin at the new start and post the missed months.
+  // Later: the bill entries before it are soft-deleted; refused if anything
+  // else (an expense or a payment someone typed) sits before the new start.
+  'group.start': {
+    role: 'admin',
+    validate: async (ctx, d) => {
+      const g = ctx.group;
+      if ((g.period || 'monthly') === 'once') throw bad('start_monthly_only');
+      const start = checkStart(d.start_cycle, currentCycle(g));
+      const { results: bills } = await ctx.db.prepare('SELECT start_cycle, deleted_at FROM bills WHERE group_id=?').bind(g.id).all();
+      const from = startOf(g, bills);
+      if (cycleIndex(start) > cycleIndex(from)) {
+        const used = await ctx.db.prepare(
+          `SELECT (SELECT COUNT(*) FROM expenses WHERE group_id=?1 AND bill_id IS NULL AND deleted_at IS NULL AND cycle < ?2)
+                + (SELECT COUNT(*) FROM payments WHERE group_id=?1 AND deleted_at IS NULL AND method <> 'opening' AND cycle < ?2) AS n`
+        ).bind(g.id, start).first();
+        if (used.n) throw bad('start_has_entries', { n: used.n });
+      }
+      return { start_cycle: start, from };
+    },
+    apply: async (ctx, p) => {
+      const g = ctx.group, db = ctx.db, t = now();
+      const { start_cycle: start, from } = p;
+      const stmts = [db.prepare('UPDATE groups SET start_cycle=? WHERE id=?').bind(start, g.id)];
+      if (start === from) return { stmts, log: { start } };
+      // Opening balances sit just before the first month; they move with it.
+      const eve = shiftCycle(start, -1);
+      stmts.push(db.prepare(`UPDATE payments SET cycle=?, date=?, updated_at=? WHERE group_id=? AND method='opening' AND deleted_at IS NULL`)
+        .bind(eve, cycleRange(eve, g.cycle_day).end, t, g.id));
+      if (cycleIndex(start) < cycleIndex(from)) {
+        // Bills that started with the group move with it; lazy posting fills
+        // the months in between on the next load (INSERT OR IGNORE, so a month
+        // that was posted — or deliberately deleted — is left as it is).
+        stmts.push(db.prepare(`UPDATE bills SET start_cycle=?, updated_at=? WHERE group_id=? AND deleted_at IS NULL AND start_cycle=?`).bind(start, t, g.id, from));
+        const before = shiftCycle(start, -1);
+        if (!g.posted_through || cycleIndex(g.posted_through) > cycleIndex(before)) {
+          stmts.push(db.prepare('UPDATE groups SET posted_through=? WHERE id=?').bind(before, g.id));
+        }
+      } else {
+        stmts.push(
+          db.prepare(`UPDATE expenses SET deleted_at=?, updated_at=? WHERE group_id=? AND bill_id IS NOT NULL AND deleted_at IS NULL AND cycle < ?`).bind(t, t, g.id, start),
+          db.prepare(`UPDATE bills SET start_cycle=?, updated_at=? WHERE group_id=? AND deleted_at IS NULL AND start_cycle < ?`).bind(start, t, g.id, start),
+        );
+      }
+      return { stmts, log: { start, from } };
+    },
+  },
+  // An opening balance: what someone already owed (or was owed) when the group
+  // moved into Qtatie. Stored as a payment dated the day before the first
+  // month, so every screen shows it as the balance carried into that month.
+  //   owes:   member owes `other`        → payment other → member
+  //   credit: `other` owes the member    → payment member → other
+  'opening.add': {
+    role: 'admin',
+    validate: async (ctx, d) => {
+      const g = ctx.group;
+      if ((g.period || 'monthly') === 'once') throw bad('opening_monthly_only');
+      const member = account(ctx, d.member_id, 'member');
+      if (member === POOL) throw bad('member_invalid');
+      const other = account(ctx, d.other ?? POOL, 'other');
+      if (other === member) throw bad('other_invalid');
+      const direction = oneOf(d.direction, ['owes', 'credit'], 'direction');
+      const amount = Number(d.amount);
+      if (!isAmount(amount)) throw bad('amount_invalid');
+      const { results: bills } = await ctx.db.prepare('SELECT start_cycle, deleted_at FROM bills WHERE group_id=?').bind(g.id).all();
+      const cycle = shiftCycle(startOf(g, bills), -1);
+      return {
+        id: clientId(d.id), amount, cycle, date: cycleRange(cycle, g.cycle_day).end,
+        from_id: direction === 'owes' ? other : member, to_id: direction === 'owes' ? member : other,
+        note: d.note ? str(d.note, { max: 120, field: 'note', optional: true }) : null,
+      };
+    },
+    apply: (ctx, p, actor) => {
+      const t = now();
+      return {
+        stmts: [ctx.db.prepare(
+          `INSERT OR IGNORE INTO payments (id, group_id, from_id, to_id, amount, date, cycle, method, note, created_by, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,'opening',?,?,?,?)`
+        ).bind(p.id, ctx.group.id, p.from_id, p.to_id, p.amount, p.date, p.cycle, p.note, actor, t, t)],
+        log: { title: memberName(ctx, p.to_id === POOL ? p.from_id : p.to_id), amount: p.amount },
+      };
+    },
+  },
+  // Away for a month: the member drops out of that cycle's recurring bills,
+  // which are re-split across whoever is left. Expenses people typed keep the
+  // split they were given.
+  'member.away': {
+    role: 'admin',
+    validate: async (ctx, d) => {
+      const m = ctx.members.find(x => x.id === d.member_id && x.status === 'active');
+      if (!m) throw notFound('member_not_found');
+      const cycle = cycleKey(d.cycle, 'cycle');
+      if (cycleIndex(cycle) > cycleIndex(currentCycle(ctx.group)) + 1) throw bad('cycle_invalid');
+      const { results } = await ctx.db.prepare('SELECT member_id, cycle FROM member_away WHERE group_id=?').bind(ctx.group.id).all();
+      const others = results.filter(a => !(a.member_id === m.id && a.cycle === cycle));
+      const away = d.away ? [...others, { member_id: m.id, cycle }] : others;
+      if (!presentIn(ctx.members.filter(x => x.status === 'active'), away, cycle).length) throw bad('split_empty');
+      return { member_id: m.id, cycle, away: d.away ? 1 : 0, list: away };
+    },
+    apply: async (ctx, p) => {
+      const db = ctx.db, g = ctx.group, t = now();
+      const stmts = [p.away
+        ? db.prepare('INSERT OR IGNORE INTO member_away (group_id, member_id, cycle, created_at) VALUES (?,?,?,?)').bind(g.id, p.member_id, p.cycle, t)
+        : db.prepare('DELETE FROM member_away WHERE group_id=? AND member_id=? AND cycle=?').bind(g.id, p.member_id, p.cycle)];
+      const [e, b] = await db.batch([
+        db.prepare('SELECT id, bill_id FROM expenses WHERE group_id=? AND cycle=? AND bill_id IS NOT NULL AND deleted_at IS NULL').bind(g.id, p.cycle),
+        db.prepare('SELECT id, split FROM bills WHERE group_id=?').bind(g.id),
+      ]);
+      const bills = new Map(b.results.map(x => [x.id, x]));
+      const here = presentIn(ctx.members, p.list, p.cycle);
+      for (const x of e.results) {
+        let split; try { split = JSON.parse(bills.get(x.bill_id)?.split); } catch { split = null; }
+        const resolved = resolveSplit(split || { mode: 'all' }, here);
+        if (!Object.keys(resolved.w || resolved.a || {}).length) continue;
+        stmts.push(db.prepare('UPDATE expenses SET split=?, updated_at=? WHERE id=?').bind(JSON.stringify(resolved), t, x.id));
+      }
+      return { stmts, log: { title: memberName(ctx, p.member_id), cycle: p.cycle, away: p.away } };
+    },
+  },
+  // Undo a delete from the last 7 days. Restored rows come back exactly as
+  // they were; a bill entry from before the group's start stays retired.
+  'entry.restore': {
+    role: 'admin',
+    validate: async (ctx, d) => {
+      const table = { expense: 'expenses', payment: 'payments', bill: 'bills', need: 'needs' }[d.kind];
+      if (!table) throw bad('kind_invalid');
+      if (typeof d.id !== 'string' || !ID_RE.test(d.id)) throw bad('id_invalid');
+      const r = await ctx.db.prepare(`SELECT * FROM ${table} WHERE id=? AND group_id=? AND deleted_at IS NOT NULL`).bind(d.id, ctx.group.id).first();
+      if (!r) throw notFound('entry_not_found');
+      if (r.deleted_at < now() - 7 * 86400000) throw bad('restore_too_old');
+      if (table === 'expenses' && r.bill_id && (ctx.group.period || 'monthly') !== 'once') {
+        const { results: bills } = await ctx.db.prepare('SELECT start_cycle, deleted_at FROM bills WHERE group_id=?').bind(ctx.group.id).all();
+        if (cycleIndex(r.cycle) < cycleIndex(startOf(ctx.group, bills))) throw bad('restore_before_start');
+      }
+      return { table, id: r.id, title: r.title || r.note || '', amount: r.amount ?? r.est_amount ?? 0 };
+    },
     apply: (ctx, p) => ({
-      stmts: [ctx.db.prepare('UPDATE groups SET name=?, emoji=?, cycle_day=?, mode=?, approval=?, join_approval=?, treasurer_id=?, currency=? WHERE id=?')
-        .bind(p.name, p.emoji, p.cycle_day, p.mode, p.approval, p.join_approval, p.treasurer_id, p.currency, ctx.group.id)],
-      log: { name: p.name },
+      stmts: [ctx.db.prepare(`UPDATE ${p.table} SET deleted_at=NULL${p.table === 'bills' ? ', active=1' : ''} WHERE id=? AND group_id=?`).bind(p.id, ctx.group.id)],
+      log: { title: p.title, amount: p.amount },
     }),
   },
   // Someone joined after the month's expenses were posted, so they have no
@@ -582,6 +757,106 @@ const OPS = {
     apply: ctx => ({ stmts: [ctx.db.prepare('UPDATE groups SET deleted_at=? WHERE id=?').bind(now(), ctx.group.id)], log: {} }),
   },
 
+  // --- Receipt photos ----------------------------------------------------------
+  // The browser shrinks the photo to a ~150 KB JPEG before sending it. A receipt
+  // can be attached to a saved expense, or to one still waiting for approval.
+  'receipt.add': {
+    role: 'member', approval: false,
+    validate: async (ctx, d) => {
+      const expenseId = typeof d.expense_id === 'string' && ID_RE.test(d.expense_id) ? d.expense_id : null;
+      if (!expenseId) throw bad('id_invalid');
+      const exists = await ctx.db.prepare('SELECT id FROM expenses WHERE id=? AND group_id=? AND deleted_at IS NULL').bind(expenseId, ctx.group.id).first()
+        || await ctx.db.prepare(`SELECT id FROM requests WHERE group_id=? AND target_id=? AND status='pending' AND created_by=?`).bind(ctx.group.id, expenseId, ctx.me.id).first();
+      if (!exists) throw notFound('expenses_not_found');
+      const mime = oneOf(d.mime, ['image/jpeg', 'image/webp', 'image/png'], 'mime');
+      if (typeof d.data !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(d.data)) throw bad('image_invalid');
+      const bytes = Uint8Array.from(atob(d.data), c => c.charCodeAt(0));
+      if (bytes.length < 100 || bytes.length > RECEIPT_MAX) throw bad('image_too_large');
+      const n = await ctx.db.prepare('SELECT COUNT(*) AS n FROM receipts WHERE expense_id=? AND group_id=? AND deleted_at IS NULL').bind(expenseId, ctx.group.id).first();
+      if (n.n >= 4) throw bad('too_many_receipts');
+      return { id: clientId(d.id), expense_id: expenseId, mime, bytes };
+    },
+    apply: (ctx, p, actor) => ({
+      stmts: [ctx.db.prepare('INSERT OR IGNORE INTO receipts (id, group_id, expense_id, mime, size, data, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)')
+        .bind(p.id, ctx.group.id, p.expense_id, p.mime, p.bytes.length, p.bytes, actor, now())],
+      log: {},
+      result: { id: p.id },
+    }),
+    quiet: true,
+  },
+  'receipt.remove': {
+    role: 'member', approval: false,
+    validate: async (ctx, d) => {
+      const r = await row(ctx, 'receipts', d.id);
+      if (!ctx.isAdmin && r.created_by !== ctx.me.id) throw forbidden();
+      return { id: r.id };
+    },
+    apply: (ctx, p) => ({ stmts: [ctx.db.prepare('UPDATE receipts SET deleted_at=? WHERE id=?').bind(now(), p.id)] }),
+    quiet: true,
+  },
+
+  // --- Reminders ---------------------------------------------------------------
+  // "Remind" on a member card: a push to their phones, at most once a day each.
+  'member.nudge': {
+    role: 'member', approval: false, quiet: true,
+    validate: (ctx, d) => {
+      const m = ctx.members.find(x => x.id === d.id && x.status === 'active');
+      if (!m || m.id === ctx.me.id) throw bad('member_invalid');
+      if (!m.user_id) return { id: m.id, user_id: null };
+      const amount = Number.isSafeInteger(d.amount) && d.amount > 0 ? Math.min(d.amount, 1e12) : 0;
+      return { id: m.id, user_id: m.user_id, amount };
+    },
+    apply: async (ctx, p) => {
+      const g = ctx.group;
+      const sent = p.user_id ? await notifyUsers(ctx.env, [p.user_id], g.id, `nudge:${todayIn(g.tz)}:${ctx.me.id}`, lang => ({
+        title: `${g.emoji} ${g.name}`,
+        body: p.amount ? pushText(lang, 'nudge_amount', { x: ctx.me.name, a: fmtMoney(p.amount, g.currency, lang) }) : pushText(lang, 'nudge', { x: ctx.me.name }),
+        url: `/g/${g.id}`,
+      })) : 0;
+      return { stmts: [], result: { sent } };
+    },
+  },
+
+  // --- Completing a group --------------------------------------------------------
+  // A trip or a one-off project ends. Closing makes the group read-only for
+  // everyone (the dispatcher refuses other ops), stops recurring bills, and
+  // clears anything still waiting for approval. Members keep full read access.
+  'group.close': {
+    role: 'admin',
+    validate: ctx => {
+      if (ctx.group.closed_at) throw bad('group_closed');
+      return {};
+    },
+    apply: (ctx, p, actor) => {
+      const t = now();
+      return {
+        stmts: [
+          ctx.db.prepare('UPDATE groups SET closed_at=?, closed_by=? WHERE id=?').bind(t, actor, ctx.group.id),
+          ctx.db.prepare(`UPDATE requests SET status='cancelled', decided_by=?, decided_at=?, reason='group_closed' WHERE group_id=? AND status='pending'`).bind(actor, t, ctx.group.id),
+          ctx.db.prepare(`UPDATE join_requests SET status='rejected', decided_by=?, decided_at=? WHERE group_id=? AND status='pending'`).bind(actor, t, ctx.group.id),
+        ],
+        log: { name: ctx.group.name },
+      };
+    },
+  },
+  'group.reopen': {
+    role: 'admin',
+    validate: ctx => {
+      if (!ctx.group.closed_at) throw bad('group_open');
+      return {};
+    },
+    apply: ctx => {
+      // Bills resume from this cycle on; the months it sat closed are not back-posted.
+      const prev = shiftCycle(currentCycle(ctx.group), -1);
+      const behind = !ctx.group.posted_through || cycleIndex(ctx.group.posted_through) < cycleIndex(prev);
+      return {
+        stmts: [ctx.db.prepare('UPDATE groups SET closed_at=NULL, closed_by=NULL, posted_through=? WHERE id=?')
+          .bind(behind ? prev : ctx.group.posted_through, ctx.group.id)],
+        log: { name: ctx.group.name },
+      };
+    },
+  },
+
   // --- The approval inbox -----------------------------------------------------
   'request.approve': {
     role: 'admin',
@@ -595,7 +870,7 @@ const OPS = {
       const payload = await def.validate(rctx, parse(r.payload) || {});
       const out = await def.apply(ctx, payload, r.created_by);
       out.stmts.push(ctx.db.prepare(`UPDATE requests SET status='approved', decided_by=?, decided_at=? WHERE id=? AND status='pending'`).bind(actor, now(), r.id));
-      return { ...out, log: { op: r.op, by: requester?.name, ...(out.log || {}) } };
+      return { ...out, log: { op: r.op, by: requester?.name, ...(out.log || {}) }, notify: requester?.user_id };
     },
   },
   'request.reject': {
@@ -606,6 +881,7 @@ const OPS = {
       return {
         stmts: [ctx.db.prepare(`UPDATE requests SET status='rejected', decided_by=?, decided_at=?, reason=? WHERE id=?`).bind(actor, now(), p.reason, p.id)],
         log: { op: r.op, by: memberName(ctx, r.created_by), reason: p.reason },
+        notify: ctx.members.find(m => m.id === r.created_by)?.user_id,
       };
     },
   },
@@ -654,6 +930,39 @@ function billFields(ctx, d) {
   };
 }
 
+/**
+ * Switching a group between monthly cycles and one period re-stamps every
+ * expense and payment, so balances follow the new rule. Nothing is deleted.
+ */
+async function restampPeriod(ctx, period, cycleDay) {
+  const g = ctx.group;
+  const db = ctx.db;
+  if (period === 'once') {
+    const fixed = g.fixed_cycle || cycleOf(todayIn(g.tz), cycleDay);
+    return [
+      db.prepare(`UPDATE groups SET period='once', fixed_cycle=? WHERE id=?`).bind(fixed, g.id),
+      db.prepare('UPDATE expenses SET cycle=? WHERE group_id=?').bind(fixed, g.id),
+      db.prepare('UPDATE payments SET cycle=? WHERE group_id=?').bind(fixed, g.id),
+    ];
+  }
+  const cur = cycleOf(todayIn(g.tz), cycleDay);
+  const prev = shiftCycle(cur, -1);
+  const behind = !g.posted_through || cycleIndex(g.posted_through) < cycleIndex(prev);
+  const stmts = [db.prepare(`UPDATE groups SET period='monthly', fixed_cycle=NULL, posted_through=? WHERE id=?`).bind(behind ? prev : g.posted_through, g.id)];
+  for (const table of ['expenses', 'payments']) {
+    const { results } = await db.prepare(`SELECT id, date FROM ${table} WHERE group_id=?`).bind(g.id).all();
+    const byCycle = new Map();
+    for (const r of results) { const c = cycleOf(r.date, cycleDay); if (!byCycle.has(c)) byCycle.set(c, []); byCycle.get(c).push(r.id); }
+    for (const [c, ids] of byCycle) {
+      for (let i = 0; i < ids.length; i += 90) {
+        const chunk = ids.slice(i, i + 90);
+        stmts.push(db.prepare(`UPDATE ${table} SET cycle=? WHERE group_id=? AND id IN (${chunk.map(() => '?').join(',')})`).bind(c, g.id, ...chunk));
+      }
+    }
+  }
+  return stmts;
+}
+
 async function pendingRequest(ctx, id) {
   const r = await ctx.db.prepare(`SELECT * FROM requests WHERE id=? AND group_id=? AND status='pending'`).bind(String(id), ctx.group.id).first();
   if (!r) throw notFound('request_not_found');
@@ -665,13 +974,25 @@ async function pendingRequest(ctx, id) {
 // ---------------------------------------------------------------------------
 
 const RANK = { member: 0, admin: 1, owner: 2 };
+// A completed group is read-only. Only these still work: reopening it, the
+// owner's housekeeping, leaving it, and the public read-only link.
+const WHEN_CLOSED = new Set(['group.reopen', 'group.delete', 'group.transfer', 'group.share', 'member.leave', 'member.nudge']);
 
-export async function runOp(env, request, gid, body) {
+const admins = ctx => ctx.members.filter(m => m.status === 'active' && m.user_id && (m.role === 'owner' || m.role === 'admin') && m.id !== ctx.me.id).map(m => m.user_id);
+
+/** Fire-and-forget: notifications must never slow down or fail the change itself. */
+function later(exec, p) {
+  const safe = p.catch(e => console.error('notify', e && e.message));
+  if (exec && exec.waitUntil) exec.waitUntil(safe);
+}
+
+export async function runOp(env, request, gid, body, exec) {
   const ctx = await loadCtx(env, request, gid);
   const def = OPS[body.op];
   if (!def) throw bad('op_unknown');
   const data = body.data && typeof body.data === 'object' ? body.data : {};
   if (RANK[ctx.me.role] < RANK[def.role]) throw forbidden('admin_only');
+  if (ctx.group.closed_at && !WHEN_CLOSED.has(body.op)) throw bad('group_closed');
 
   const payload = await def.validate(ctx, data);
 
@@ -696,6 +1017,8 @@ export async function runOp(env, request, gid, body) {
         .bind(id, gid, body.op, payload.id || payload.need_id || null, JSON.stringify(payload), ctx.me.id, t),
       ctx.db.prepare('UPDATE groups SET rev = rev + 1 WHERE id = ?').bind(gid),
     ]);
+    const g = ctx.group;
+    later(exec, notifyUsers(env, admins(ctx), gid, `req:${id}`, lang => ({ title: `${g.emoji} ${g.name}`, body: pushText(lang, 'req_new', { x: ctx.me.name }), url: `/g/${gid}/more#approvals` })));
     return json({ pending: true, request_id: id }, 202);
   }
 
@@ -707,5 +1030,11 @@ export async function runOp(env, request, gid, body) {
   }
   stmts.push(ctx.db.prepare('UPDATE groups SET rev = rev + 1 WHERE id = ?').bind(gid));
   await ctx.db.batch(stmts);
+  // Tell a member when an admin decides on their request.
+  if ((body.op === 'request.approve' || body.op === 'request.reject') && out.notify) {
+    const g = ctx.group;
+    const key = body.op === 'request.approve' ? 'approved' : 'rejected';
+    later(exec, notifyUsers(env, [out.notify], gid, `${key}:${payload.id}`, lang => ({ title: `${g.emoji} ${g.name}`, body: pushText(lang, key), url: `/g/${gid}/ledger` })));
+  }
   return json({ ok: true, ...(out.result || {}) });
 }

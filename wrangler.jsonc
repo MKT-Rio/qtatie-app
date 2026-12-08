@@ -27,6 +27,11 @@
     { "name": "LIMITER", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } }
   ],
 
-  // Nightly cleanup of expired sessions and link codes (03:00 Riyadh).
-  "triggers": { "crons": ["0 0 * * *"] }
+  // Backup endpoint (GET /api/admin/backup). Put the SHA-256 of your own random
+  // key here to enable it; left empty, the route returns 404.
+  "vars": { "BACKUP_KEY_SHA256": "" },
+
+  // Daily at 09:00 Riyadh: clean up expired sessions and link codes, then send
+  // push reminders to members who still owe (cycle start and every 7 days).
+  "triggers": { "crons": ["0 6 * * *"] }
 }

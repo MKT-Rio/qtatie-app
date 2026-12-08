@@ -1,16 +1,26 @@
 // The group screen: Month · Ledger · Needs · More.
 
-import { S, ACTIONS, render, nav, derive, doOp, who, loadSnap, loadMe, showError } from '../core.js';
+import { S, ACTIONS, render, nav, derive, doOp, who, loadSnap, loadMe, showError, orderedGroups } from '../core.js';
 import { t } from '../i18n.js';
 import { newId } from '../api.js';
 import {
   esc, cat, money, moneyText, fcycle, fdate, ago, dirOf, avatar, openSheet, confirmSheet, toast,
   catOf, categoriesOf, copyText, whatsapp, shareOrWhatsapp, closeAllSheets,
 } from '../ui.js';
-import { POOL, shiftCycle, cycleIndex, cycleRange, byCategory, perPerson, sharesOf, isWithdrawal } from '../shared/money.js';
+import { POOL, shiftCycle, cycleIndex, cycleRange, byCategory, perPerson, sharesOf, isWithdrawal, settleUp, todayIn, lifetimeSummary, toMinor } from '../shared/money.js';
 import { play } from '../sound.js';
 import { statusChip } from './start.js';
-import { expenseSheet, paymentSheet, quickPaySheet, needSheet, buySheet, billSheet, memberSheet, groupSettingsSheet, requestSummary } from './forms.js';
+import { expenseSheet, paymentSheet, quickPaySheet, needSheet, buySheet, billSheet, memberSheet, groupSettingsSheet, requestSummary, receiptPicker, uploadReceipt } from './forms.js';
+import { shareImage, printStatement } from '../statement.js';
+import { qrSvg } from '../qr.js';
+import { api } from '../api.js';
+
+/** A trip says "your share", not "your share this month". */
+function tm(d, key, vars) {
+  const k = key + '_once';
+  const s = t(k, vars);
+  return d.once && s !== k ? s : t(key, vars);
+}
 
 const gidNow = () => S.route.params.gid;
 
@@ -26,17 +36,108 @@ export function groupView() {
   <main class="page group has-tabbar">
     <header class="topbar sticky">
       <a href="/" data-link class="icon-btn" aria-label="back">‹</a>
-      <div class="grow title-wrap"><span class="g-emoji sm">${esc(snap.group.emoji)}</span><h1 class="g-title" dir="${dirOf(snap.group.name)}">${esc(snap.group.name)}</h1></div>
+      <button class="grow title-wrap title-btn" data-act="switch-group" aria-label="${esc(t('switch_group'))}" aria-haspopup="dialog"><span class="g-emoji sm">${esc(snap.group.emoji)}</span><h1 class="g-title" dir="${dirOf(snap.group.name)}">${esc(snap.group.name)}</h1>${S.groups.length > 1 ? '<span class="caret" aria-hidden="true">▾</span>' : ''}</button>
       ${d.isAdmin && d.approvalsCount ? `<a class="icon-btn bell" href="/g/${gid}/more#approvals" data-link aria-label="${esc(t('approvals'))}">🔔<span class="badge">${d.approvalsCount}</span></a>` : ''}
-      <button class="icon-btn" data-act="invite" aria-label="${esc(t('invite'))}">👋</button>
+      ${d.closed ? '' : `<button class="icon-btn" data-act="invite" aria-label="${esc(t('invite'))}">👋</button>`}
     </header>
     ${S.offline ? `<div class="banner warn">${t('offline')}</div>` : ''}
+    ${d.closed ? closedBanner(d) : ''}
     ${body}
-    ${tab === 'ledger' || tab === 'month' ? `<button class="fab" data-act="add-menu" aria-label="${esc(t('add'))}">＋</button>` : ''}
-    ${tab === 'needs' ? `<button class="fab" data-act="need-new" aria-label="${esc(t('propose'))}">＋</button>` : ''}
-    <nav class="tabbar">${tabs.map(([k, ic]) => `<a href="/g/${gid}/${k}" data-link class="${k === tab ? 'on' : ''}"><span>${ic}</span><small>${t('tab_' + k)}</small>${k === 'more' && d.isAdmin && d.approvalsCount ? `<i class="dot"></i>` : ''}</a>`).join('')}</nav>
+    ${!d.closed && (tab === 'ledger' || tab === 'month') ? `<button class="fab" data-act="add-menu" aria-label="${esc(t('add'))}">＋</button>` : ''}
+    ${!d.closed && tab === 'needs' ? `<button class="fab" data-act="need-new" aria-label="${esc(t('propose'))}">＋</button>` : ''}
+    <nav class="tabbar">${tabs.map(([k, ic]) => `<a href="/g/${gid}/${k}" data-link class="${k === tab ? 'on' : ''}"><span>${ic}</span><small>${k === 'month' && d.once ? t('tab_summary') : t('tab_' + k)}</small>${k === 'more' && d.isAdmin && d.approvalsCount ? `<i class="dot"></i>` : ''}</a>`).join('')}</nav>
   </main>`;
 }
+
+// ---------------------------------------------------------------------------
+// Completed groups — read-only, with an all-time final statement.
+// ---------------------------------------------------------------------------
+
+const closedDate = g => fdate(todayIn(g.tz, new Date(g.closed_at)), { day: 'numeric', month: 'long', year: 'numeric' });
+
+function closedBanner(d) {
+  const g = d.snap.group;
+  const by = g.closed_by && d.memberById[g.closed_by];
+  return `<div class="banner done-banner"><div class="row between gap">
+    <span class="grow"><b>${t('closed_banner', { d: closedDate(g) })}</b>${by ? ` · <span dir="${dirOf(by.name)}">${esc(t('closed_by_x', { x: by.name }))}</span>` : ''}
+      <small class="block">${t('read_only_note')}</small></span>
+    ${d.isAdmin ? `<button class="btn sm ghost" data-act="group-reopen">↩︎ ${t('reopen')}</button>` : ''}</div></div>`;
+}
+
+function finalSummary(d) {
+  const L = d.lifetime;
+  const { snap, cur } = d;
+  const rows = L.rows.filter(x => d.memberById[x.id].status === 'active' || x.charges || x.paid || x.closing);
+  const open = Object.fromEntries(Object.entries(L.net).filter(([k, v]) => v && (k !== POOL || snap.group.mode === 'split')));
+  const transfers = L.outstanding ? settleUp(open) : [];
+  const cats = L.byCategory;
+  return `<section class="card final-card">
+    <div class="sec-title">🏁 ${t('final_summary')}</div>
+    <div class="stat-row"><div><div class="muted small">${t('final_total')}</div><div class="h2">${money(L.total, cur)}</div>
+      ${tripRange(d) ? `<div class="muted small">${tripRange(d)}</div>` : ''}</div>
+      ${snap.group.mode === 'pool' && L.poolCash ? `<div><div class="muted small">${L.poolCash < 0 ? t('pool_short') : t('in_pool')}</div><div class="h2 ${L.poolCash < 0 ? 'neg' : ''}">${L.poolCash < 0 ? '−' : ''}${money(L.poolCash, cur)}</div></div>` : ''}</div>
+    ${cats.length ? `<div class="catbar">${cats.map(c => `<i style="width:${(c.amount / (L.total || 1)) * 100}%;background:${catOf(snap.group, c.category).color}"></i>`).join('')}</div>
+      <div class="catkey">${cats.map(c => { const cm = catOf(snap.group, c.category); return `<span><i style="background:${cm.color}"></i>${cm.emoji} ${esc(cm.label)} ${money(c.amount, cur)}</span>`; }).join('')}</div>` : ''}
+    <div class="final-table" role="table">
+      <div class="ft-row ft-head" role="row"><span role="columnheader"></span><span role="columnheader">${t('final_share')}</span><span role="columnheader">${t('final_paid')}</span><span role="columnheader">${t('final_balance')}</span></div>
+      ${rows.map(x => { const m = d.memberById[x.id]; return `<div class="ft-row" role="row">
+        <span class="ft-name" role="cell">${esc(m.emoji)} <span dir="${dirOf(m.name)}">${esc(m.name)}</span></span>
+        <span role="cell">${money(x.charges, cur)}</span><span role="cell">${money(x.paid - x.received, cur)}</span>
+        <span role="cell" class="${x.closing < 0 ? 'bad' : x.closing > 0 ? 'ok' : ''}">${x.closing < 0 ? '−' : x.closing > 0 ? '+' : ''}${money(Math.abs(x.closing), cur)}</span></div>`; }).join('')}
+    </div>
+    ${transfers.length ? `<div class="sec-title">${t('final_left')}</div>${transfers.map(tr => `<div class="li settle-row"><span class="grow"><b dir="${dirOf(who(d, tr.from))}">${esc(who(d, tr.from))}</b> ← <b dir="${dirOf(who(d, tr.to))}">${esc(who(d, tr.to))}</b></span>${money(tr.amount, cur)}</div>`).join('')}`
+      : `<div class="pill ok">${t('final_all_settled')}</div>`}
+  </section>`;
+}
+
+// A trip has no months: show its dates and running total instead.
+function tripHeader(d) {
+  const L = d.lifetime;
+  return `<div class="cycle-bar trip-bar"><div class="grow center">
+    <div class="cycle-name">${esc(KIND_LABEL(d))} · ${money(L.total, d.cur)}</div>
+    <div class="muted small">${tripRange(d) || t('trip_running')}</div></div></div>`;
+}
+/** A trip's dates: the ones the admin set, else its first and last entries. */
+function tripRange(d) {
+  const g = d.snap.group, L = d.lifetime;
+  const a = g.trip_start || L?.first, b = g.trip_end || (g.trip_start && !L?.last ? null : L?.last);
+  if (!a) return '';
+  return b ? t('final_period', { a: fdate(a), b: fdate(b) }) : t('trip_from', { a: fdate(a) });
+}
+const KIND_LABEL = d => t('kind_' + d.snap.group.kind);
+
+// Everyone settled on a one-off group that has gone quiet → offer to complete it.
+const QUIET_DAYS = 14;
+const promptKey = gid => 'qtatie:close-later:' + gid;
+function settledPrompt(d) {
+  const L = d.lifetime;
+  if (!d.isAdmin || d.closed || !L.total || L.outstanding || d.pending.length) return '';
+  const lastAt = Math.max(0, ...d.snap.activity.map(a => a.created_at));
+  if (Date.now() - lastAt < QUIET_DAYS * 86400000) return '';
+  let later = 0;
+  try { later = Number(localStorage.getItem(promptKey(d.snap.group.id))) || 0; } catch {}
+  if (Date.now() - later < 30 * 86400000) return '';
+  return `<div class="banner done-banner"><div class="row between gap"><b class="grow">${t('settled_prompt')}</b>
+    <span class="row gap-sm"><button class="btn sm primary" data-act="group-close">🏁 ${t('close_anyway')}</button>
+    <button class="btn sm ghost" data-act="close-later">${t('later')}</button></span></div></div>`;
+}
+ACTIONS['close-later'] = () => { try { localStorage.setItem(promptKey(gidNow()), String(Date.now())); } catch {} render(); };
+
+ACTIONS['group-reopen'] = async () => {
+  if (!(await confirmSheet(t('reopen_group') + '?'))) return;
+  doOp(gidNow(), 'group.reopen', {}, { ok: t('reopen_done') });
+};
+
+ACTIONS['group-close'] = async () => {
+  const d = derive(gidNow());
+  const L = d.lifetime || lifetimeSummary(d.snap);
+  const msg = t('close_confirm', { g: d.snap.group.name }) + (L.outstanding ? '\n\n' + t('close_unsettled', { a: moneyText(L.outstanding, d.cur) }) : '');
+  if (!(await confirmSheet(msg, { ok: '🏁 ' + t('close_anyway') }))) return;
+  const gid = gidNow();
+  delete S.cycle[gid];
+  const r = await doOp(gid, 'group.close', {}, { ok: t('closed_done'), celebrate: true });
+  if (r) { await loadMe().catch(() => {}); nav(`/g/${gid}/month`, { replace: true }); }
+};
 
 // ---------------------------------------------------------------------------
 // Month
@@ -46,11 +147,19 @@ function cycleSwitcher(d) {
   const { snap, cycle } = d;
   const r = cycleRange(cycle, snap.group.cycle_day);
   const atNow = cycle === snap.group.current_cycle;
+  const atStart = cycleIndex(cycle) <= cycleIndex(firstCycle(snap));
   return `<div class="cycle-bar">
-    <button class="icon-btn" data-act="cycle" data-d="-1" aria-label="previous">‹</button>
+    <button class="icon-btn" data-act="cycle" data-d="-1" ${atStart ? 'disabled' : ''} aria-label="previous">‹</button>
     <div class="grow center"><div class="cycle-name">${fcycle(cycle, snap.group.cycle_day)}</div><div class="muted small">${fdate(r.start)} – ${fdate(r.end)}</div></div>
     <button class="icon-btn" data-act="cycle" data-d="1" ${atNow ? 'disabled' : ''} aria-label="next">›</button>
   </div>`;
+}
+
+/** The earliest month worth showing: the group's start, or an older entry. */
+function firstCycle(snap) {
+  let first = snap.group.start_cycle || snap.group.current_cycle;
+  for (const x of [...snap.expenses, ...snap.payments]) if (x.cycle && !x.deleted_at && x.method !== 'opening' && x.cycle < first) first = x.cycle;
+  return first;
 }
 
 ACTIONS.cycle = ds => {
@@ -58,6 +167,7 @@ ACTIONS.cycle = ds => {
   const d = derive(gid);
   const next = shiftCycle(d.cycle, Number(ds.d));
   if (cycleIndex(next) > cycleIndex(d.snap.group.current_cycle)) return;
+  if (cycleIndex(next) < cycleIndex(firstCycle(d.snap))) return;
   S.cycle[gid] = next;
   render();
 };
@@ -72,14 +182,14 @@ function monthTab(d) {
     const lines = [];
     if (r.opening > 0) lines.push([t('carried_credit'), '−' + money(r.opening, cur), 'ok']);
     if (r.opening < 0) lines.push([t('carried_debt'), money(-r.opening, cur), 'bad']);
-    lines.push([t('your_share'), money(r.charges, cur), '']);
+    lines.push([tm(d, 'your_share'), money(r.charges, cur), '']);
     if (r.paid) lines.push([t('you_paid'), '−' + money(r.paid, cur), 'ok']);
     if (r.received) lines.push([snap.group.mode === 'pool' ? t('you_withdrew') : t('you_received'), money(r.received, cur), '']);
     const big = r.due
       ? `<div class="muted">${t('your_due')}</div><div class="due bad">${money(r.due, cur)}</div>`
       : r.credit
-        ? `<div class="muted">${t('you_have_credit')}</div><div class="due ok">${money(r.credit, cur)}</div>`
-        : `<div class="due ok clear">${t('you_are_clear')}</div>`;
+        ? `<div class="muted">${tm(d, 'you_have_credit')}</div><div class="due ok">${money(r.credit, cur)}</div>`
+        : `<div class="due ok clear">${tm(d, 'you_are_clear')}</div>`;
     const st = d.streakOf(r.id);
     const avail = d.withdrawableOf(r.id);
     hero = `<section class="hero-card ${r.due ? 'owes' : 'clear'}">
@@ -88,10 +198,10 @@ function monthTab(d) {
       ${st >= 2 ? `<div class="streak">${t('streak', { n: st })}</div>` : ''}
       <div class="breakdown">${lines.map(([k, v, c]) => `<div class="bl"><span>${k}</span><span class="${c}">${v}</span></div>`).join('')}</div>
       <div class="row gap">
-        ${r.due ? `<button class="btn primary grow lg" data-act="i-paid">${t('i_paid')}</button>` : ''}
-        <button class="btn ${r.due ? 'ghost' : 'primary'} grow" data-act="share-summary">📤 ${t('share_summary')}</button>
+        ${r.due && !d.closed ? `<button class="btn primary grow lg" data-act="i-paid">${t('i_paid')}</button>` : ''}
+        <button class="btn ${r.due && !d.closed ? 'ghost' : 'primary'} grow" data-act="share-summary">📤 ${t('share_summary')}</button>
       </div>
-      ${avail ? `<button class="btn ghost block" data-act="withdraw">🏧 ${t('withdraw')} · ${money(avail, cur)}</button>` : ''}
+      ${avail && !d.closed ? `<button class="btn ghost block" data-act="withdraw">🏧 ${t('withdraw')} · ${money(avail, cur)}</button>` : ''}
     </section>`;
   }
 
@@ -100,16 +210,26 @@ function monthTab(d) {
     : '';
   const pendingNote = d.myPending.length ? `<a class="banner info" href="/g/${snap.group.id}/ledger" data-link>${t('your_pending', { n: d.myPending.length })}</a>` : '';
 
+  const monthStart = monthStartNote(d);
   const pct = s.target ? Math.min(100, Math.round((s.collected / s.target) * 100)) : 100;
   const owing = s.rows.filter(x => x.due > 0).length;
+  // "To collect" is not just this month's spend: it also holds earlier arrears and
+  // withdrawals, less credits. Show that sum so the numbers visibly add up.
+  const extra = s.target - s.total;
+  const whoLeft = owing === 1 ? t('who_1') : owing === 2 ? t('who_2') : t(owing <= 10 ? 'who_few' : 'who_many', { n: owing });
   const pool = snap.group.mode === 'pool' ? `<section class="card">
     <div class="stat-row">
       <div><div class="muted small">${s.poolCash < 0 ? t('pool_short') : t('in_pool')}</div><div class="h2 ${s.poolCash < 0 ? 'neg' : ''}">${s.poolCash < 0 ? '−' : ''}${money(s.poolCash, cur)}</div></div>
-      <div class="end"><div class="muted small">${t('total')}</div><div class="h3">${money(s.total, cur)}</div></div>
+    </div>
+    <div class="recon">
+      <div class="bl"><span>${tm(d, 'month_spent')}</span><span>${money(s.total, cur)}</span></div>
+      ${extra ? `<div class="bl"><span>${extra > 0 ? '+ ' + t('carried_extra') : '− ' + t('carried_credit_sum')}</span><span>${money(Math.abs(extra), cur)}</span></div>` : ''}
+      <div class="bl total"><span>${t('to_collect')}</span><span>${money(s.target, cur)}</span></div>
     </div>
     <div class="progress" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i style="width:${pct}%"></i></div>
-    <div class="row between small"><span class="muted">${t('collected_of', { a: money(s.collected, cur), b: money(s.target, cur) })}</span>
-      <span>${owing ? t('left_with', { a: money(s.outstanding, cur), n: owing }) : t('everyone_paid')}</span></div>
+    <div class="row between small"><span class="muted">${t('collected_pct', { a: money(s.collected, cur), p: pct })}</span>
+      <span>${owing ? t('left_with', { a: money(s.outstanding, cur), who: whoLeft }) : t('everyone_paid')}</span></div>
+    ${cashReport(d)}
   </section>` : '';
 
   const rows = s.rows.filter(x => d.memberById[x.id].status === 'active' || x.charges || x.paid || x.closing);
@@ -117,7 +237,7 @@ function monthTab(d) {
     <div class="sec-title">${t('members')}</div>
     ${rows.map(x => {
       const m = d.memberById[x.id];
-      const badges = (m.role === 'owner' ? ' 👑' : m.role === 'admin' ? ' ⭐' : '') + (snap.group.mode === 'pool' && snap.group.treasurer_id === m.id ? ' 🏦' : '');
+      const badges = (m.role === 'owner' ? ' 👑' : m.role === 'admin' ? ' ⭐' : '') + (snap.group.mode === 'pool' && snap.group.treasurer_id === m.id ? ' 🏦' : '') + (isAway(d, m.id) ? ` 🏖️` : '');
       return `<button class="li btn-li" data-act="member-card" data-id="${m.id}">
         ${avatar(m)}<span class="grow"><span dir="${dirOf(m.name)}">${esc(m.name)}</span>${badges}
         ${!m.linked ? `<small class="muted block">${t('not_linked')}</small>` : m.name_locked ? `<small class="muted block">${t('renamed_note')}</small>` : ''}</span>
@@ -127,10 +247,12 @@ function monthTab(d) {
 
   let settle = '';
   if (snap.group.mode === 'split') {
-    settle = `<section class="card list"><div class="sec-title">🤝 ${t('settle_title')}</div>
-      ${d.transfers.length ? d.transfers.map(tr => `<div class="li"><span class="grow"><b>${esc(who(d, tr.from))}</b> ← <b>${esc(who(d, tr.to))}</b></span>
-        ${money(tr.amount, cur)}
-        ${tr.from === snap.me.member_id || d.isAdmin ? `<button class="btn sm" data-act="record-transfer" data-from="${tr.from}" data-to="${tr.to}" data-a="${tr.amount}">${t('record_it')}</button>` : ''}</div>`).join('')
+    settle = `<section class="card list settle"><div class="row between"><div class="sec-title">🤝 ${t('settle_title')}</div>
+        ${d.transfers.length > 1 ? `<button class="btn ghost sm" data-act="share-settle">📤 ${t('share_all')}</button>` : ''}</div>
+      ${d.transfers.length ? d.transfers.map(tr => `<div class="li settle-row"><span class="grow"><b dir="${dirOf(who(d, tr.from))}">${esc(who(d, tr.from))}</b> ← <b dir="${dirOf(who(d, tr.to))}">${esc(who(d, tr.to))}</b><br>${money(tr.amount, cur)}</span>
+        <span class="row gap-sm">
+          <button class="btn ghost sm" data-act="share-transfer" data-from="${tr.from}" data-to="${tr.to}" data-a="${tr.amount}" aria-label="${esc(t('share_one'))}">💬</button>
+          ${!d.closed && (tr.from === snap.me.member_id || d.isAdmin) ? `<button class="btn sm" data-act="record-transfer" data-from="${tr.from}" data-to="${tr.to}" data-a="${tr.amount}">${t('record_it')}</button>` : ''}</span></div>`).join('')
         : `<div class="muted pad">${t('settle_none')}</div>`}
     </section>`;
   }
@@ -138,14 +260,62 @@ function monthTab(d) {
   const cats = byCategory(s.expenses);
   const catTotal = cats.reduce((a, c) => a + c.amount, 0);
   const spend = `<section class="card">
-    <div class="sec-title">${t('month_spend')}</div>
+    <div class="sec-title">${tm(d, 'month_spend')}</div>
     ${cats.length ? `<div class="catbar">${cats.map(c => `<i style="width:${(c.amount / catTotal) * 100}%;background:${catOf(snap.group, c.category).color}"></i>`).join('')}</div>
       <div class="catkey">${cats.map(c => { const cm = catOf(snap.group, c.category); return `<span><i style="background:${cm.color}"></i>${cm.emoji} ${esc(cm.label)} ${money(c.amount, cur)}</span>`; }).join('')}</div>`
       : `<div class="muted">${t('no_spend')}</div>`}
   </section>`;
 
-  return `${cycleSwitcher(d)}${adminNote}${pendingNote}${hero}${pool}${settle}${members}${spend}<div class="fab-space"></div>`;
+  if (d.closed) return `${finalSummary(d)}${d.once ? '' : cycleSwitcher(d)}${pool}${members}${spend}`;
+  const top = d.once ? `${tripHeader(d)}${settledPrompt(d)}` : cycleSwitcher(d);
+  return snap.group.mode === 'split'
+    ? `${top}${monthStart}${adminNote}${pendingNote}${settle}${hero}${members}${spend}<div class="fab-space"></div>`
+    : `${top}${monthStart}${adminNote}${pendingNote}${hero}${pool}${settle}${members}${spend}<div class="fab-space"></div>`;
 }
+
+const isAway = (d, id, cycle = d.cycle) => (d.snap.away || []).some(a => a.member_id === id && a.cycle === cycle);
+
+// First three days of a new month: admins get a one-tap "send the summary".
+const startKey = (gid, c) => `qtatie:month-shared:${gid}:${c}`;
+function monthStartNote(d) {
+  const g = d.snap.group;
+  if (!d.isAdmin || d.once || d.closed || d.cycle !== g.current_cycle) return '';
+  const day = Math.round((Date.parse(g.today) - Date.parse(cycleRange(g.current_cycle, g.cycle_day).start)) / 86400000);
+  if (day < 0 || day > 2) return '';
+  try { if (localStorage.getItem(startKey(g.id, g.current_cycle))) return ''; } catch {}
+  return `<div class="banner info"><div class="row between gap"><span class="grow"><b>${t('summary_ready_t')}</b><small class="block">${t('summary_ready_s')}</small></span>
+    <span class="row gap-sm"><button class="btn sm primary" data-act="month-share">📤 ${t('send')}</button><button class="btn sm ghost" data-act="month-share-later" aria-label="${esc(t('later'))}">✕</button></span></div></div>`;
+}
+const markShared = () => { const g = derive(gidNow()).snap.group; try { localStorage.setItem(startKey(g.id, g.current_cycle), '1'); } catch {} };
+ACTIONS['month-share'] = () => { markShared(); ACTIONS['share-summary'](); render(); };
+ACTIONS['month-share-later'] = () => { markShared(); render(); };
+
+// The treasurer's view of the pool for this month: cash in, cash out, cash now.
+function cashReport(d) {
+  const s = d.summary, cur = d.cur;
+  if (!s.poolIn && !s.poolSpent && !s.poolOut && !s.poolCashOpen) return '';
+  const line = (k, v, c = '') => `<div class="bl ${c}"><span>${k}</span><span>${v}</span></div>`;
+  const signed = v => `${v < 0 ? '−' : ''}${money(Math.abs(v), cur)}`;
+  return `<details class="cash-report"><summary>🧾 ${t('cash_report')}</summary>
+    <div class="recon">
+      ${line(t('cash_open'), signed(s.poolCashOpen))}
+      ${line('+ ' + t('cash_in'), money(s.poolIn, cur), 'ok')}
+      ${line('− ' + t('cash_spent'), money(s.poolSpent, cur))}
+      ${s.poolOut ? line('− ' + t('cash_out'), money(s.poolOut, cur)) : ''}
+      ${line(t('cash_close'), signed(s.poolCash), 'total')}
+    </div>
+    <button class="btn ghost sm block" data-act="share-cash">📤 ${t('share_report')}</button></details>`;
+}
+ACTIONS['share-cash'] = () => {
+  const d = derive(gidNow());
+  const s = d.summary, cur = d.cur, g = d.snap.group;
+  const m = v => `${v < 0 ? '-' : ''}${moneyText(Math.abs(v), cur)}`;
+  const text = [`🧾 ${t('cash_report')} — ${g.name} · ${fcycle(d.cycle, g.cycle_day)}`,
+    `${t('cash_open')}: ${m(s.poolCashOpen)}`, `+ ${t('cash_in')}: ${moneyText(s.poolIn, cur)}`,
+    `- ${t('cash_spent')}: ${moneyText(s.poolSpent, cur)}`, ...(s.poolOut ? [`- ${t('cash_out')}: ${moneyText(s.poolOut, cur)}`] : []),
+    `= ${t('cash_close')}: ${m(s.poolCash)}`].join('\n');
+  shareOrWhatsapp(text);
+};
 
 ACTIONS['i-paid'] = () => {
   const d = derive(gidNow());
@@ -163,11 +333,36 @@ ACTIONS.withdraw = () => {
   quickPaySheet(d.snap.group.id, { to_id: me, amount: d.withdrawableOf(me), withdraw: true });
 };
 
+// Settle-up messages: one line per transfer, ready for WhatsApp.
+const settleLine = (d, tr) => t('settle_msg', { from: who(d, tr.from), to: who(d, tr.to), a: moneyText(tr.amount, d.cur), g: d.snap.group.name });
+ACTIONS['share-transfer'] = ds => {
+  const d = derive(gidNow());
+  play('tap');
+  shareOrWhatsapp(settleLine(d, { from: ds.from, to: ds.to, amount: Number(ds.a) }));
+};
+ACTIONS['share-settle'] = () => {
+  const d = derive(gidNow());
+  shareOrWhatsapp(`🤝 ${t('settle_title')}\n` + d.transfers.map(tr => '• ' + settleLine(d, tr)).join('\n'));
+};
+
+// Tap the group name to jump straight to another group.
+ACTIONS['switch-group'] = () => {
+  const here = gidNow();
+  const list = orderedGroups();
+  if (list.length < 2) return;
+  openSheet({
+    title: t('switch_group'),
+    body: `<div class="list switch-list">${list.map(g => `<a class="li btn-li ${g.id === here ? 'on' : ''}" href="/g/${g.id}" data-link ${g.id === here ? 'aria-current="page"' : ''}>
+      <span class="g-emoji sm">${esc(g.emoji)}</span><span class="grow"><b dir="${dirOf(g.name)}">${esc(g.name)}</b><br><small class="muted">${t('kind_' + g.kind)}${g.closed_at ? ' · 🏁 ' + t('completed') : ''}</small></span>${g.id === here ? '✓' : '<span class="chev">›</span>'}</a>`).join('')}
+      <a class="li btn-li" href="/" data-link>🏠 <span class="grow">${t('my_groups')}</span><span class="chev">›</span></a></div>`,
+  });
+};
+
 ACTIONS['record-transfer'] = ds => quickPaySheet(gidNow(), { from_id: ds.from, to_id: ds.to, amount: Number(ds.a) });
 
 function summaryText(d) {
   const { snap, summary: s, cur } = d;
-  const lines = [t('wa_summary_head', { g: snap.group.name, c: fcycle(d.cycle, snap.group.cycle_day) }), t('wa_total', { a: moneyText(s.total, cur) })];
+  const lines = [t('wa_summary_head', { g: snap.group.name, c: d.once ? t('kind_' + snap.group.kind) : fcycle(d.cycle, snap.group.cycle_day) }), t('wa_total', { a: moneyText(s.total, cur) })];
   if (snap.group.mode === 'pool') lines.push(t('wa_pool', { a: (s.poolCash < 0 ? '−' : '') + moneyText(s.poolCash, cur) }));
   lines.push('');
   for (const r of s.rows) {
@@ -182,7 +377,23 @@ function summaryText(d) {
   return lines.join('\n');
 }
 
-ACTIONS['share-summary'] = () => shareOrWhatsapp(summaryText(derive(gidNow())));
+ACTIONS['share-summary'] = () => {
+  const d = derive(gidNow());
+  openSheet({
+    title: t('share_title'),
+    body: `<div class="stack">
+      <button class="btn primary block" data-k="text">💬 ${t('share_text')}</button>
+      <button class="btn ghost block" data-k="image">🖼️ ${t('share_image')}</button>
+      <button class="btn ghost block" data-k="pdf">📄 ${t('share_pdf')}</button></div>`,
+    onMount: (el, close) => el.querySelectorAll('[data-k]').forEach(b => b.onclick = async () => {
+      const k = b.dataset.k;
+      close();
+      if (k === 'text') shareOrWhatsapp(summaryText(d));
+      else if (k === 'image') { try { await shareImage(d); } catch (e) { if (e?.name !== 'AbortError') showError(e); } }
+      else printStatement(d);
+    }),
+  });
+};
 
 ACTIONS['member-card'] = ds => {
   const gid = gidNow();
@@ -193,9 +404,10 @@ ACTIONS['member-card'] = ds => {
   const st = d.streakOf(m.id);
   const mine = d.summary.payments.filter(p => p.from_id === m.id || (p.to_id === m.id && isWithdrawal(p)));
   const avail = d.withdrawableOf(m.id);
+  const admin = d.isAdmin && !d.closed;
   const lines = [
     [r.opening >= 0 ? t('carried_credit') : t('carried_debt'), money(Math.abs(r.opening), cur)],
-    [t('your_share'), money(r.charges, cur)],
+    [tm(d, 'your_share'), money(r.charges, cur)],
     [t('you_paid'), money(r.paid, cur)],
     [t('remaining'), money(r.due, cur)],
   ];
@@ -207,19 +419,30 @@ ACTIONS['member-card'] = ds => {
       ${mine.length ? `<div class="sec-title">${t('their_payments')}</div>
         <div class="card list">${mine.map(p => `<div class="li">${isWithdrawal(p) ? '<span class="av pay out">🏧</span>' : '<span class="av pay">💸</span>'}
           <span class="grow">${isWithdrawal(p) ? `<span class="warn-ink">−${money(p.amount, cur)}</span> · ${t('withdrawal')}` : money(p.amount, cur)}<small class="muted block">${t('m_' + p.method)} · ${fdate(p.date)}</small></span>
-          ${d.isAdmin || p.created_by === d.snap.me.member_id ? `<button class="btn sm ghost" data-void="${p.id}" aria-label="${esc(t('void_payment'))}">✕</button>` : ''}</div>`).join('')}</div>` : ''}
+          ${!d.closed && (d.isAdmin || p.created_by === d.snap.me.member_id) ? `<button class="btn sm ghost" data-void="${p.id}" aria-label="${esc(t('void_payment'))}">✕</button>` : ''}</div>`).join('')}</div>` : ''}
       <div class="stack">
-        ${r.due && m.id !== d.snap.me.member_id ? `<button class="btn primary block" data-nudge>🔔 ${t('remind')} (${t('whatsapp')})</button>` : ''}
-        ${d.isAdmin && r.due > 0 ? `<button class="btn primary block" data-paid>✅ ${t('mark_paid')} · ${money(r.due, cur)}<small class="muted block">${t('mark_paid_hint')}</small></button>` : ''}
-        ${d.isAdmin && avail && m.id !== d.snap.me.member_id ? `<button class="btn ghost block" data-withdraw>🏧 ${t('withdraw_for', { x: esc(m.name) })} · ${money(avail, cur)}</button>` : ''}
-        ${d.isAdmin && m.id !== d.snap.me.member_id ? `<button class="btn ghost block" data-record>💸 ${t('record_received')}</button>` : ''}
-        ${d.isAdmin && r.status === 'none' && d.summary.total ? `<button class="btn ghost block" data-include>➕ ${t('include_in_month')}</button>` : ''}
-        ${d.isAdmin ? `<button class="btn ghost block" data-signin>🔑 ${t('send_signin')}</button>` : ''}
-        ${d.isAdmin ? `<button class="btn ghost block" data-edit>✏️ ${t('edit')}</button>` : ''}
+        ${r.due && m.id !== d.snap.me.member_id ? `<button class="btn primary block" data-nudge>🔔 ${t('remind')}</button>` : ''}
+        ${admin && r.due > 0 ? `<button class="btn primary block" data-paid>✅ ${t('mark_paid')} · ${money(r.due, cur)}<small class="muted block">${t('mark_paid_hint')}</small></button>` : ''}
+        ${admin && avail && m.id !== d.snap.me.member_id ? `<button class="btn ghost block" data-withdraw>🏧 ${t('withdraw_for', { x: esc(m.name) })} · ${money(avail, cur)}</button>` : ''}
+        ${admin && m.id !== d.snap.me.member_id ? `<button class="btn ghost block" data-record>💸 ${t('record_received')}</button>` : ''}
+        ${admin && r.status === 'none' && d.summary.total ? `<button class="btn ghost block" data-include>➕ ${t('include_in_month')}</button>` : ''}
+        ${admin && !d.once && m.status === 'active' ? `<button class="btn ghost block" data-away>${isAway(d, m.id) ? `↩︎ ${t('away_back')}` : `🏖️ ${t('away_set')}`}<small class="muted block">${esc(fcycle(d.cycle, d.snap.group.cycle_day))}</small></button>` : ''}
+        ${admin ? `<button class="btn ghost block" data-signin>🔑 ${t('send_signin')}</button>` : ''}
+        ${admin ? `<button class="btn ghost block" data-edit>✏️ ${t('edit')}</button>` : ''}
       </div>`,
     onMount: (el, close) => {
       const nudge = el.querySelector('[data-nudge]');
-      if (nudge) nudge.onclick = () => whatsapp(t('wa_nudge', { x: m.name, a: moneyText(r.due, cur), g: d.snap.group.name }));
+      // A push to their phone when they have notifications on; WhatsApp otherwise.
+      if (nudge) nudge.onclick = async () => {
+        const viaWa = () => whatsapp(t('wa_nudge', { x: m.name, a: moneyText(r.due, cur), g: d.snap.group.name }));
+        if (!m.linked) return viaWa();
+        try {
+          const res = await api.op(gid, 'member.nudge', { id: m.id, amount: r.due });
+          if (res.sent) { toast(t('reminded')); play('chirp'); close(); return; }
+          toast(t('nudge_fallback'));
+        } catch { /* offline or refused: WhatsApp still works */ }
+        viaWa();
+      };
       const rec = el.querySelector('[data-record]');
       if (rec) rec.onclick = () => { close(); quickPaySheet(gid, { from_id: m.id, to_id: d.snap.group.mode === 'pool' ? POOL : d.snap.me.member_id, amount: r.due, received: true }); };
       const wd = el.querySelector('[data-withdraw]');
@@ -255,6 +478,8 @@ ACTIONS['member-card'] = ds => {
         close();
         doOp(gid, 'payment.remove', { id: b.dataset.void });
       });
+      const aw = el.querySelector('[data-away]');
+      if (aw) aw.onclick = () => { close(); doOp(gid, 'member.away', { member_id: m.id, cycle: d.cycle, away: !isAway(d, m.id) }, { ok: t('done') }); };
       const inc = el.querySelector('[data-include]');
       if (inc) inc.onclick = async () => {
         const n = d.snap.members.filter(x => x.status === 'active').length;
@@ -313,13 +538,6 @@ ACTIONS['req-reject'] = ds => openSheet({
 });
 ACTIONS['req-cancel'] = ds => doOp(gidNow(), 'request.cancel', { id: ds.id }, { ok: t('done') });
 
-// A cycle is named after the month it starts in, so with payday 27 an item
-// dated 1 Oct sits under "September"; the range makes that visible.
-function rangeText(cycle, cycleDay) {
-  const r = cycleRange(cycle, cycleDay);
-  return `<bdi>${fdate(r.start)} – ${fdate(r.end)}</bdi>`;
-}
-
 function ledgerTab(d) {
   const { snap, cur } = d;
   const f = S.ledgerFilter;
@@ -329,7 +547,8 @@ function ledgerTab(d) {
   items.sort((a, b) => (b.date > a.date ? 1 : b.date < a.date ? -1 : b.at - a.at));
 
   const byCycle = new Map();
-  for (const it of items) { if (!byCycle.has(it.cycle)) byCycle.set(it.cycle, []); byCycle.get(it.cycle).push(it); }
+  // The ledger is listed by calendar month of the entry's date (balances still use cycles).
+  for (const it of items) { const m = (it.date || '').slice(0, 7) || it.cycle; if (!byCycle.has(m)) byCycle.set(m, []); byCycle.get(m).push(it); }
   const cycles = [...byCycle.keys()].sort().reverse();
 
   const row = it => {
@@ -339,10 +558,15 @@ function ledgerTab(d) {
         <span class="av cat" style="--c:${catOf(snap.group, e.category).color}">${catOf(snap.group, e.category).emoji}</span>
         <span class="grow"><span dir="${dirOf(e.title)}">${esc(e.title)}</span>
           <small class="muted block">${e.paid_by === POOL ? t('from_pool') : t('paid_by_x', { x: esc(who(d, e.paid_by)) })} · ${fdate(e.date)}
-          ${e.bill_id ? ` · <span class="tag">${t('recurring')}</span>` : ''}${e.estimated ? ` · <span class="tag warn">${t('estimated')}</span>` : ''}${e.need_id ? ' · 🎯' : ''}</small></span>
-        ${money(e.amount, cur)}</button>`;
+          ${e.bill_id ? ` · <span class="tag">${t('recurring')}</span>` : ''}${e.estimated ? ` · <span class="tag warn">${t('estimated')}</span>` : ''}${e.need_id ? ' · 🎯' : ''}${receiptCount(d, e.id) ? ' · 📎' : ''}</small></span>
+        <span class="amt-col">${money(e.amount, cur)}${e.orig_currency ? `<small class="muted block">${money(e.orig_amount, e.orig_currency)}</small>` : ''}</span></button>`;
     }
     const p = it.x;
+    if (p.method === 'opening') return `<button class="li btn-li" data-act="payment-open" data-id="${p.id}">
+      <span class="av pay">📌</span>
+      <span class="grow">${t('m_opening')} · <b>${esc(who(d, p.to_id === POOL ? p.from_id : p.to_id))}</b>
+        <small class="muted block">${esc(openingText(d, p))}</small></span>
+      ${money(p.amount, cur)}</button>`;
     if (isWithdrawal(p) && snap.group.mode === 'pool') return `<button class="li btn-li" data-act="payment-open" data-id="${p.id}">
       <span class="av pay out">🏧</span>
       <span class="grow"><b>${esc(who(d, p.to_id))}</b> · ${t('withdrawal')}
@@ -358,7 +582,7 @@ function ledgerTab(d) {
   return `
     ${pendingBlock(d)}
     <div class="seg filter">${['all', 'expenses', 'payments', ...(snap.group.mode === 'pool' && snap.payments.some(isWithdrawal) ? ['withdrawals'] : [])].map(k => `<button class="${f === k ? 'on' : ''}" data-act="ledger-filter" data-k="${k}">${t(k)}</button>`).join('')}</div>
-    ${cycles.length ? cycles.map(c => `<section class="card list"><div class="sec-title">${fcycle(c, snap.group.cycle_day)}${snap.group.cycle_day > 1 ? ` <small class="muted">· ${rangeText(c, snap.group.cycle_day)}</small>` : ''}</div>${byCycle.get(c).map(row).join('')}</section>`).join('')
+    ${cycles.length ? cycles.map(c => `<section class="card list"><div class="sec-title">${fcycle(c)}</div>${byCycle.get(c).map(row).join('')}</section>`).join('')
       : `<div class="empty">${cat('sleepy', 100)}<p class="muted">${t('empty_ledger')}</p></div>`}
     <div class="fab-space"></div>`;
 }
@@ -374,12 +598,16 @@ ACTIONS['expense-open'] = ds => {
   openSheet({
     title: `${catOf(d.snap.group, e.category).emoji} ${e.title}`,
     body: `<div class="center"><div class="due">${money(e.amount, d.cur)}</div>
+      ${e.orig_currency ? `<div class="muted">${money(e.orig_amount, e.orig_currency)} × ${esc(e.fx_rate)}</div>` : ''}
       <div class="muted">${e.paid_by === POOL ? t('from_pool') : t('paid_by_x', { x: esc(who(d, e.paid_by)) })} · ${fdate(e.date, { day: 'numeric', month: 'long', year: 'numeric' })}</div>
       ${e.note ? `<p dir="${dirOf(e.note)}">${esc(e.note)}</p>` : ''}</div>
+      ${receiptsBlock(d, e)}
       <div class="sec-title">${t('shares')}</div>
       <div class="breakdown">${Object.entries(sh).map(([id, v]) => `<div class="bl"><span>${esc(d.memberById[id]?.emoji || '')} ${esc(who(d, id))}</span><span>${money(v, d.cur)}</span></div>`).join('')}</div>
-      <div class="row gap"><button class="btn ghost grow" data-edit>✏️ ${t('edit')}</button><button class="btn danger-ghost grow" data-del>🗑️ ${t('delete')}</button></div>`,
+      ${d.closed ? '' : `<div class="row gap"><button class="btn ghost grow" data-edit>✏️ ${t('edit')}</button><button class="btn danger-ghost grow" data-del>🗑️ ${t('delete')}</button></div>`}`,
     onMount: (el, close) => {
+      bindReceipts(el, d, e, close);
+      if (d.closed) return;
       el.querySelector('[data-edit]').onclick = () => { close(); expenseSheet(gid, e); };
       el.querySelector('[data-del]').onclick = async () => {
         if (!(await confirmSheet(t('confirm_delete'), { danger: true, ok: t('delete') }))) return;
@@ -392,8 +620,17 @@ ACTIONS['expense-open'] = ds => {
 
 ACTIONS['payment-open'] = ds => {
   const gid = gidNow();
-  const p = derive(gid).snap.payments.find(x => x.id === ds.id);
-  if (p) paymentSheet(gid, p);
+  const d = derive(gid);
+  const p = d.snap.payments.find(x => x.id === ds.id);
+  if (!p) return;
+  if (p.method === 'opening') return openingSheet(gid);
+  if (!d.closed) return paymentSheet(gid, p);
+  openSheet({
+    title: isWithdrawal(p) ? `🏧 ${t('withdrawal')}` : `💸 ${who(d, p.from_id)} ← ${who(d, p.to_id)}`,
+    body: `<div class="center"><div class="due">${money(p.amount, d.cur)}</div>
+      <div class="muted">${t('m_' + p.method)} · ${fdate(p.date, { day: 'numeric', month: 'long', year: 'numeric' })}</div>
+      ${p.note ? `<p dir="${dirOf(p.note)}">${esc(p.note)}</p>` : ''}</div>`,
+  });
 };
 
 // ---------------------------------------------------------------------------
@@ -414,7 +651,8 @@ function needsTab(d) {
     const up = vs.filter(v => v.value > 0).length, down = vs.filter(v => v.value < 0).length;
     const mine = vs.find(v => v.member_id === snap.me.member_id)?.value || 0;
     const each = n.est_amount ? perPerson(n.est_amount, active)[snap.me.member_id] ?? Math.round(n.est_amount / Math.max(1, active.length)) : 0;
-    const canVote = n.status === 'open' || n.status === 'approved';
+    const canVote = !d.closed && (n.status === 'open' || n.status === 'approved');
+    const ro = d.closed;
     const pctUp = active.length ? Math.round((up / active.length) * 100) : 0;
     return `<article class="need ${n.status}">
       <div class="need-top"><span class="need-emoji">${esc(n.emoji)}</span>
@@ -427,11 +665,11 @@ function needsTab(d) {
       <div class="row gap-sm wrap">
         ${canVote ? `<button class="vote ${mine > 0 ? 'on' : ''}" data-act="vote" data-id="${n.id}" data-v="${mine > 0 ? 0 : 1}">👍 ${up}</button>
           <button class="vote ${mine < 0 ? 'on bad' : ''}" data-act="vote" data-id="${n.id}" data-v="${mine < 0 ? 0 : -1}">👎 ${down}</button>` : ''}
-        ${(d.isAdmin || (n.created_by === snap.me.member_id && n.status === 'open')) && n.status !== 'bought' ? `<button class="btn sm ghost" data-act="need-edit" data-id="${n.id}" aria-label="${esc(t('edit'))}">✏️</button>` : ''}
+        ${!ro && (d.isAdmin || (n.created_by === snap.me.member_id && n.status === 'open')) && n.status !== 'bought' ? `<button class="btn sm ghost" data-act="need-edit" data-id="${n.id}" aria-label="${esc(t('edit'))}">✏️</button>` : ''}
         <span class="grow"></span>
-        ${d.isAdmin && n.status === 'open' ? `<button class="btn sm ok" data-act="need-decide" data-id="${n.id}" data-s="approved">${t('approve')}</button><button class="btn sm ghost" data-act="need-decide" data-id="${n.id}" data-s="rejected">${t('reject')}</button>` : ''}
-        ${d.isAdmin && n.status === 'rejected' ? `<button class="btn sm ghost" data-act="need-decide" data-id="${n.id}" data-s="open">${t('reopen')}</button>` : ''}
-        ${n.status === 'approved' ? `<button class="btn sm primary" data-act="need-buy" data-id="${n.id}">🛒 ${t('mark_bought')}</button>` : ''}
+        ${!ro && d.isAdmin && n.status === 'open' ? `<button class="btn sm ok" data-act="need-decide" data-id="${n.id}" data-s="approved">${t('approve')}</button><button class="btn sm ghost" data-act="need-decide" data-id="${n.id}" data-s="rejected">${t('reject')}</button>` : ''}
+        ${!ro && d.isAdmin && n.status === 'rejected' ? `<button class="btn sm ghost" data-act="need-decide" data-id="${n.id}" data-s="open">${t('reopen')}</button>` : ''}
+        ${!ro && n.status === 'approved' ? `<button class="btn sm primary" data-act="need-buy" data-id="${n.id}">🛒 ${t('mark_bought')}</button>` : ''}
       </div>
     </article>`;
   };
@@ -463,10 +701,11 @@ const inviteUrl = code => `${location.origin}/j/${code}`;
 function moreTab(d) {
   const { snap, cur } = d;
   const g = snap.group;
+  const admin = d.isAdmin && !d.closed;
   const invite = `<section class="card invite-box">
     <div class="row"><div class="grow"><div class="h3">👋 ${t('invite')}</div><div class="muted small">${g.join_approval ? t('invite_sub') : t('invite_sub_open')}</div></div></div>
     <div class="code-box" dir="ltr">${esc(g.invite_code.slice(0, 4))} ${esc(g.invite_code.slice(4))}</div>
-    <div class="row gap"><button class="btn primary grow" data-act="invite">📤 ${t('whatsapp')}</button><button class="btn ghost grow" data-act="copy-invite">🔗 ${t('copy')}</button>
+    <div class="row gap"><button class="btn primary grow" data-act="invite">📤 ${t('whatsapp')}</button><button class="btn ghost grow" data-act="copy-invite">🔗 ${t('copy')}</button><button class="btn ghost" data-act="invite-qr" aria-label="${esc(t('qr_show'))}">▦</button>
     ${d.isAdmin ? `<button class="btn ghost" data-act="rotate-invite" aria-label="${esc(t('new_code'))}">🔄</button>` : ''}</div>
   </section>`;
 
@@ -480,16 +719,16 @@ function moreTab(d) {
   </section>` : '';
 
   const members = `<section class="card list"><div class="row between"><div class="sec-title">👥 ${t('members')}</div>
-      ${d.isAdmin ? `<button class="btn sm ghost" data-act="member-new">＋ ${t('add_member')}</button>` : ''}</div>
-    ${snap.members.map(m => `<button class="li btn-li ${m.status === 'left' ? 'dim' : ''}" ${d.isAdmin ? `data-act="member-edit" data-id="${m.id}"` : ''}>
+      ${admin ? `<button class="btn sm ghost" data-act="member-new">＋ ${t('add_member')}</button>` : ''}</div>
+    ${snap.members.map(m => `<button class="li btn-li ${m.status === 'left' ? 'dim' : ''}" ${admin ? `data-act="member-edit" data-id="${m.id}"` : ''}>
       ${avatar(m)}<span class="grow"><span dir="${dirOf(m.name)}">${esc(m.name)}</span>
       <small class="muted block">${t('role_' + m.role)}${m.weight !== 100 ? ` · ${t('weight')} ${m.weight / 100}` : ''}${!m.linked ? ' · ' + t('not_linked') : ''}${m.status === 'left' ? ' · ' + t('left') : ''}</small></span>
-      ${d.isAdmin ? '<span class="chev">›</span>' : ''}</button>`).join('')}
+      ${admin ? '<span class="chev">›</span>' : ''}</button>`).join('')}
   </section>`;
 
   const bills = `<section class="card list"><div class="row between"><div><div class="sec-title">🔁 ${t('bills')}</div><small class="muted">${t('bills_sub')}</small></div>
-      ${d.isAdmin ? `<button class="btn sm ghost" data-act="bill-new">＋ ${t('add_bill')}</button>` : ''}</div>
-    ${snap.bills.length ? snap.bills.map(b => `<button class="li btn-li ${b.active ? '' : 'dim'}" ${d.isAdmin ? `data-act="bill-edit" data-id="${b.id}"` : ''}>
+      ${admin ? `<button class="btn sm ghost" data-act="bill-new">＋ ${t('add_bill')}</button>` : ''}</div>
+    ${snap.bills.length ? snap.bills.map(b => `<button class="li btn-li ${b.active && !d.closed ? '' : 'dim'}" ${admin ? `data-act="bill-edit" data-id="${b.id}"` : ''}>
       <span class="av cat" style="--c:${catOf(snap.group, b.category).color}">${catOf(snap.group, b.category).emoji}</span>
       <span class="grow">${esc(b.title)}<small class="muted block">${b.every === 1 ? t('monthly') : t('every_n', { n: b.every })} · ${basisNote(b, cur)}${b.variable ? ' · ' + t('estimated') : ''}</small></span>
       ${money(b.amount, cur)}</button>`).join('') : `<div class="muted pad">—</div>`}
@@ -504,15 +743,19 @@ function moreTab(d) {
   }).join('');
 
   const settings = `<section class="card list">
-    ${d.isAdmin ? `<button class="li btn-li" data-act="group-settings">⚙️ <span class="grow">${t('group_settings')}</span><span class="chev">›</span></button>` : ''}
+    ${admin ? `<button class="li btn-li" data-act="group-settings">⚙️ <span class="grow">${t('group_settings')}</span><span class="chev">›</span></button>` : ''}
+    ${admin ? `<button class="li btn-li" data-act="group-close">🏁 <span class="grow">${t('close_group')}<small class="muted block">${t('close_group_sub')}</small></span><span class="chev">›</span></button>` : ''}
+    ${d.isAdmin && d.closed ? `<button class="li btn-li" data-act="group-reopen">↩︎ <span class="grow">${t('reopen_group')}</span><span class="chev">›</span></button>` : ''}
     ${d.isAdmin ? `<div class="li"><span>🌐</span><span class="grow">${t('public_link')}<small class="muted block">${g.share_token ? t('public_on') : t('public_off')}</small></span>
       ${g.share_token ? `<button class="btn sm ghost" data-act="copy-public">${t('copy')}</button>` : ''}
       <label class="switch"><input type="checkbox" data-act="toggle-public" ${g.share_token ? 'checked' : ''}><span></span></label></div>` : ''}
+    ${admin && !d.once ? `<button class="li btn-li" data-act="opening">📌 <span class="grow">${t('opening_title')}<small class="muted block">${t('opening_sub')}</small></span><span class="chev">›</span></button>` : ''}
+    ${admin && snap.deleted?.length ? `<button class="li btn-li" data-act="deleted">🗑️ <span class="grow">${t('deleted_title')}</span><span class="pill">${snap.deleted.length}</span><span class="chev">›</span></button>` : ''}
     <a class="li btn-li" href="/api/groups/${g.id}/export.csv" download>📊 <span class="grow">${t('export_csv')}</span></a>
     ${snap.me.role !== 'owner' ? `<button class="li btn-li danger-text" data-act="leave-group">🚪 <span class="grow">${t('leave_group')}</span></button>` : ''}
   </section>`;
 
-  return `${invite}${approvals}${members}${bills}${settings}
+  return `${d.closed ? '' : invite}${d.closed ? '' : approvals}${members}${d.once && !snap.bills.length ? '' : bills}${settings}
     <section class="card list"><div class="sec-title">🕘 ${t('activity')}</div>${acts || '<div class="muted pad">—</div>'}</section>`;
 }
 
@@ -521,6 +764,50 @@ ACTIONS.invite = () => {
   shareOrWhatsapp(t('wa_invite', { g: d.snap.group.name, u: inviteUrl(d.snap.group.invite_code) }));
 };
 ACTIONS['copy-invite'] = () => copyText(inviteUrl(derive(gidNow()).snap.group.invite_code));
+ACTIONS['invite-qr'] = () => {
+  const g = derive(gidNow()).snap.group;
+  openSheet({
+    title: `${g.emoji} ${g.name}`,
+    body: `<div class="center qr-box">${qrSvg(inviteUrl(g.invite_code), { label: t('qr_show') })}
+      <div class="code-box" dir="ltr">${esc(g.invite_code.slice(0, 4))} ${esc(g.invite_code.slice(4))}</div>
+      <p class="muted">${t('qr_hint')}</p></div>`,
+  });
+};
+
+// ---------------------------------------------------------------------------
+// Receipt photos
+// ---------------------------------------------------------------------------
+
+const receiptsOf = (d, expenseId) => (d.snap.receipts || []).filter(r => r.expense_id === expenseId);
+const receiptCount = (d, expenseId) => receiptsOf(d, expenseId).length;
+const receiptUrl = (d, r) => `/api/groups/${d.snap.group.id}/receipts/${r.id}`;
+
+function receiptsBlock(d, e) {
+  const list = receiptsOf(d, e.id);
+  if (!list.length && d.closed) return '';
+  const me = d.snap.me.member_id;
+  return `<div class="sec-title">🧾 ${t('receipts')}</div>
+    <div class="receipts">${list.map(r => `<span class="receipt">
+      <a href="${receiptUrl(d, r)}" target="_blank" rel="noopener"><img src="${receiptUrl(d, r)}" alt="${esc(t('receipts'))}" loading="lazy"></a>
+      ${!d.closed && (d.isAdmin || r.created_by === me) ? `<button class="icon-btn sm" data-del-receipt="${r.id}" aria-label="${esc(t('delete_receipt'))}">✕</button>` : ''}</span>`).join('')}</div>
+    ${!d.closed && list.length < 4 ? receiptPicker() : ''}`;
+}
+
+function bindReceipts(el, d, e, close) {
+  const gid = d.snap.group.id;
+  const input = el.querySelector('[data-receipt-input]');
+  if (input) input.onchange = async () => {
+    const file = input.files && input.files[0];
+    if (!file) return;
+    toast(t('receipt_uploading'));
+    if (await uploadReceipt(gid, e.id, file)) { close(); toast(t('receipt_added')); }
+  };
+  el.querySelectorAll('[data-del-receipt]').forEach(b => b.onclick = async () => {
+    if (!(await confirmSheet(t('delete_receipt') + '?', { danger: true, ok: t('delete') }))) return;
+    close();
+    doOp(gid, 'receipt.remove', { id: b.dataset.delReceipt }, { ok: t('delete') });
+  });
+}
 ACTIONS['rotate-invite'] = async () => { if (await confirmSheet(t('new_code') + '?')) doOp(gidNow(), 'group.invite', {}, { ok: t('new_code') + ' ✅' }); };
 ACTIONS['join-approve'] = ds => doOp(gidNow(), 'join.approve', { id: ds.id }, { ok: '✓', celebrate: true });
 ACTIONS['join-reject'] = ds => doOp(gidNow(), 'join.reject', { id: ds.id }, { ok: t('reject') });
@@ -539,3 +826,83 @@ ACTIONS['leave-group'] = async () => {
 };
 
 export { closeAllSheets, loadSnap, showError, toast };
+
+// ---------------------------------------------------------------------------
+// Opening balances — what people already owed (or were owed) before Qtatie.
+// ---------------------------------------------------------------------------
+
+/** "Saad owes the pool" / "the pool owes Saad" / "Saad owes Ahmed". */
+function openingText(d, p) {
+  // A payment other → member means the member owes `other`.
+  return t('opening_line', { a: who(d, p.to_id), b: who(d, p.from_id) });
+}
+
+function openingSheet(gid) {
+  const d = derive(gid);
+  const g = d.snap.group, cur = d.cur;
+  const list = d.snap.payments.filter(p => p.method === 'opening');
+  const people = d.snap.members.filter(m => m.status === 'active');
+  const opt = (v, l, on) => `<option value="${esc(v)}" ${on ? 'selected' : ''}>${esc(l)}</option>`;
+  openSheet({
+    title: `📌 ${t('opening_title')}`,
+    body: `<p class="hint">${t('opening_sub')}</p>
+      <div class="card list">${list.length ? list.map(p => `<div class="li"><span class="grow">${esc(openingText(d, p))}</span>${money(p.amount, cur)}
+        ${d.isAdmin && !d.closed ? `<button class="btn sm ghost" data-del="${p.id}" aria-label="${esc(t('delete'))}">✕</button>` : ''}</div>`).join('') : `<div class="muted pad">${t('opening_none')}</div>`}</div>
+      ${d.isAdmin && !d.closed ? `<form class="form">
+        <div class="row gap">
+          <label class="field grow"><span>${t('opening_member')}</span><select name="member">${people.map(m => opt(m.id, `${m.emoji} ${m.name}`)).join('')}</select></label>
+          <div class="field"><span>&nbsp;</span><div class="seg">
+            <label><input type="radio" name="direction" value="owes" checked><span>${t('opening_owes')}</span></label>
+            <label><input type="radio" name="direction" value="credit"><span>${t('opening_credit')}</span></label></div></div>
+        </div>
+        <label class="field"><span>${t('opening_with')}</span><select name="other">
+          ${g.mode === 'pool' ? opt(POOL, t('pool_label'), true) : ''}${people.map(m => opt(m.id, `${m.emoji} ${m.name}`)).join('')}</select></label>
+        <label class="field"><span>${t('amount')}</span><input name="amount" inputmode="decimal" dir="ltr" required placeholder="0"></label>
+        <button class="btn primary block" type="submit">＋ ${t('add_opening')}</button>
+      </form>` : ''}`,
+    onMount: (el, close) => {
+      el.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+        if (!(await confirmSheet(t('confirm_delete'), { danger: true, ok: t('delete') }))) return;
+        close();
+        doOp(gid, 'payment.remove', { id: b.dataset.del });
+      });
+    },
+    onSubmit: async form => {
+      const amount = toMinor(form.amount.value, cur);
+      if (!amount || Number.isNaN(amount)) { toast(t('err_amount_invalid'), 'err'); return false; }
+      const r = await doOp(gid, 'opening.add', {
+        id: newId(), member_id: form.member.value, other: form.other.value,
+        direction: form.querySelector('input[name=direction]:checked').value, amount,
+      });
+      if (!r) return false;
+      setTimeout(() => openingSheet(gid), 0);
+      return true;
+    },
+  });
+}
+ACTIONS.opening = () => openingSheet(gidNow());
+
+// ---------------------------------------------------------------------------
+// Recently deleted — an admin can bring back anything from the last 7 days.
+// ---------------------------------------------------------------------------
+
+ACTIONS.deleted = () => {
+  const gid = gidNow();
+  const d = derive(gid);
+  const icon = { expense: '🧾', payment: '💸', bill: '🔁', need: '🎯' };
+  openSheet({
+    title: `🗑️ ${t('deleted_title')}`,
+    body: `<p class="hint">${t('deleted_sub')}</p><div class="card list">${(d.snap.deleted || []).map(x => `<div class="li">
+      <span class="av">${icon[x.kind]}</span><span class="grow"><span dir="${dirOf(x.title || '')}">${esc(x.title || t('del_' + x.kind))}</span>
+      <small class="muted block">${t('del_' + x.kind)} · ${ago(x.deleted_at)}</small></span>
+      ${x.amount ? money(x.amount, d.cur) : ''}
+      <button class="btn sm ghost" data-restore="${x.kind}:${x.id}">↩︎ ${t('restore')}</button></div>`).join('')}</div>`,
+    onMount: (el, close) => {
+      el.querySelectorAll('[data-restore]').forEach(b => b.onclick = () => {
+        const [kind, id] = b.dataset.restore.split(':');
+        close();
+        doOp(gid, 'entry.restore', { kind, id }, { ok: t('restored'), celebrate: true });
+      });
+    },
+  });
+};

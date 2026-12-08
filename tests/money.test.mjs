@@ -272,3 +272,101 @@ test('streaks (one pass) matches the per-member reference on random ledgers', as
     for (const id of ids) assert.equal(fast(id), ref(data, id, '2026-09'), `round ${round}, member ${id}`);
   }
 });
+
+test('lifetimeSummary: a finished trip adds up across months and matches balances()', async () => {
+  const { lifetimeSummary } = await import('../public/js/shared/money.js');
+  const members = [M('a'), M('b'), M('c')];
+  const all3 = resolveSplit({ mode: 'all' }, members);
+  const expenses = [
+    { amount: 90000, paid_by: 'a', split: all3, cycle: '2026-09', date: '2026-09-28', category: 'other' }, // hotel
+    { amount: 30000, paid_by: 'b', split: all3, cycle: '2026-10', date: '2026-10-02', category: 'food' },  // dinner
+    { amount: 99999, paid_by: 'c', split: all3, cycle: '2026-10', date: '2026-10-03', deleted_at: 1 },      // voided
+  ];
+  const payments = [{ from_id: 'c', to_id: 'a', amount: 40000, cycle: '2026-10', date: '2026-10-05' }];
+  const L = lifetimeSummary({ members, expenses, payments });
+  assert.equal(L.total, 120000);
+  assert.equal(L.first, '2026-09-28');
+  assert.equal(L.last, '2026-10-05');
+  const net = balances({ expenses, payments });
+  for (const m of members) assert.equal(L.byId[m.id].closing, net[m.id] || 0);
+  assert.equal(sum(Object.fromEntries(L.rows.map(r => [r.id, r.charges]))), 120000);
+  // a paid 90k, owed 40k share, received 40k → +10k; b paid 30k − 40k → −10k; c paid 40k − 40k → 0
+  assert.deepEqual(L.rows.map(r => r.closing), [10000, -10000, 0]);
+  assert.equal(L.outstanding, 10000);
+  assert.equal(L.byId.c.status, 'settled');
+  assert.deepEqual(settleUp(L.net), [{ from: 'b', to: 'a', amount: 10000 }]);
+  assert.deepEqual(L.byCategory.map(c => c.category), ['other', 'food']);
+});
+
+test('foreign currency: rates normalise, conversion is exact and half-up', async () => {
+  const { convertMinor, normaliseRate, cycleFor } = await import('../public/js/shared/money.js');
+  assert.equal(normaliseRate('٤٫٠٥٠'), '4.05');
+  assert.equal(normaliseRate('1,5'), '1.5');
+  assert.equal(normaliseRate('0007.25'), '7.25');
+  for (const bad of ['0', '-1', 'abc', '', '1.123456789', '1e3']) assert.equal(normaliseRate(bad), null, bad);
+  assert.equal(convertMinor(12000, 'EUR', '4.05', 'SAR'), 48600);         // 120 € → 486 SAR
+  assert.equal(convertMinor(12050, 'EUR', '4.05', 'SAR'), 48803);         // 488.025 → 488.03
+  assert.equal(convertMinor(100000, 'JPY', '0.0251', 'SAR'), 251000);     // yen has no decimals
+  assert.equal(convertMinor(1000, 'SAR', '0.0998', 'KWD'), 998);          // dinar has three
+  assert.ok(Number.isNaN(convertMinor(100, 'XXX', '1', 'SAR')));
+  // Big but safe: no float drift.
+  assert.equal(convertMinor(99999999999, 'USD', '3.75', 'SAR'), 374999999996);
+  // Trips keep one cycle whatever the date.
+  const trip = { period: 'once', fixed_cycle: '2026-09', cycle_day: 1 };
+  assert.equal(cycleFor(trip, '2026-11-30'), '2026-09');
+  assert.equal(cycleFor({ period: 'monthly', cycle_day: 27 }, '2026-11-28'), '2026-11');
+});
+
+test('opening balances: carried into the first month, not counted as money paid', async () => {
+  const { lifetimeSummary } = await import('../public/js/shared/money.js');
+  const members = [M('a'), M('b')];
+  // b already owed the pool 300 (pool → b), a was owed 100 by the pool (a → pool).
+  const payments = [
+    { from_id: POOL, to_id: 'b', amount: 30000, cycle: '2026-08', date: '2026-08-31', method: 'opening' },
+    { from_id: 'a', to_id: POOL, amount: 10000, cycle: '2026-08', date: '2026-08-31', method: 'opening' },
+    { from_id: 'b', to_id: POOL, amount: 30000, cycle: '2026-09', date: '2026-09-05', method: 'transfer' },
+  ];
+  const expenses = [{ amount: 20000, paid_by: POOL, cycle: '2026-09', date: '2026-09-01', split: { mode: 'shares', w: { a: 100, b: 100 } } }];
+  const s = cycleSummary({ members, expenses, payments }, '2026-09');
+  assert.equal(s.byId.b.opening, -30000);
+  assert.equal(s.byId.a.opening, 10000);
+  assert.equal(s.byId.b.due, 10000);            // 300 old + 100 share − 300 paid
+  assert.equal(s.byId.a.due, 0);                // 100 credit covers the 100 share
+  const L = lifetimeSummary({ members, expenses, payments });
+  assert.equal(L.byId.b.paid, 30000, 'the opening balance is not a payment');
+  assert.equal(L.byId.b.opening, -30000);
+  assert.equal(L.first, '2026-09-01', 'the trip/summary range ignores the opening entry');
+});
+
+test('pool cash report: start + in − spent − withdrawn = now', () => {
+  const members = [M('a'), M('b')];
+  const expenses = [
+    { amount: 10000, paid_by: POOL, cycle: '2026-09', split: { mode: 'shares', w: { a: 100, b: 100 } } },
+    { amount: 4000, paid_by: POOL, cycle: '2026-10', split: { mode: 'shares', w: { a: 100, b: 100 } } },
+  ];
+  const payments = [
+    { from_id: 'a', to_id: POOL, amount: 20000, cycle: '2026-09' },
+    { from_id: 'b', to_id: POOL, amount: 5000, cycle: '2026-10' },
+    { from_id: POOL, to_id: 'a', amount: 1000, cycle: '2026-10' },
+  ];
+  const s = cycleSummary({ members, expenses, payments }, '2026-10');
+  assert.equal(s.poolCashOpen, 10000);
+  assert.equal(s.poolCashOpen + s.poolIn - s.poolSpent - s.poolOut, s.poolCash);
+  assert.equal(s.poolCash, 10000);
+});
+
+test('pool cash ignores opening balances; withdrawals are capped by real cash', async () => {
+  const { poolCash, withdrawable } = await import('../public/js/shared/money.js');
+  const members = [M('a'), M('b')];
+  const payments = [
+    { from_id: POOL, to_id: 'b', amount: 45000, cycle: '2026-08', method: 'opening' },     // b owes the pool 450
+    { from_id: 'a', to_id: POOL, amount: 20000, cycle: '2026-08', method: 'opening' },     // the pool owes a 200
+    { from_id: 'b', to_id: POOL, amount: 10000, cycle: '2026-09', method: 'transfer' },    // real cash: 100
+  ];
+  const data = { members, expenses: [], payments };
+  assert.equal(poolCash(data), 10000);
+  const s = cycleSummary(data, '2026-09');
+  assert.equal(s.poolCashOpen, 0);
+  assert.equal(s.poolCash, 10000);
+  assert.equal(withdrawable(data, 'a'), 10000, 'a is owed 200 but the pool only holds 100');
+});

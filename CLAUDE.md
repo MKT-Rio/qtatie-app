@@ -17,6 +17,10 @@ Arabic-first PWA, planned for public release.
 | `public/js/theme.js` | The six cat coats. A coat only overrides CSS variables; the mascot shares them, so new coats need no SVG work. |
 | `public/js/sound.js` | Synthesised cat sounds (Web Audio). No audio assets anywhere in the project. |
 | `tools/make-icons.mjs` | Regenerates icons with no deps. |
+| `src/worker/push.js` | Web Push with Web Crypto only (VAPID + RFC 8291). The server makes its own VAPID key pair on first use and keeps it in `app_keys`. |
+| `src/worker/reminders.js` | Daily cron (09:00 Riyadh): "your share" on cycle day 0, then every 7 days while owed. Monthly groups only; `push_log` makes each reminder fire once. |
+| `public/js/statement.js` | Statement as a PNG (canvas) or PDF (print). |
+| `public/js/qr.js` | Our own QR encoder (byte mode, level M, v1–10). Third-party code is not vendored into this app. |
 | `docs/PLAN.md` | Research, product decisions, roadmap to public launch. |
 
 ## Never lose data (learned the hard way, 2026-09-12)
@@ -30,8 +34,9 @@ group. Recovered with D1 Time Travel. The rules below are not negotiable:
 2. **Tests never touch production.** `api.smoke.mjs` and `api.features.mjs` refuse any
    BASE that isn't localhost. To check the live site use `npm run health` (read-only).
 3. **`npm run deploy` backs up first** and stops if the backup looks wrong.
-4. **Backups live in `backups/`** (keep it on synced/offsite storage) and are never pruned.
-   `npm run backup` any time; the file is a full `.sql` dump.
+4. **One backup route:** `GET /api/admin/backup` (read-only, key-protected, login tables
+   excluded). Scheduled backups and `npm run backup` both use it; keep the files offsite
+   and never prune them. See DEPLOY.md §2.
 5. **If data goes missing**, do not improvise:
    `npx wrangler@4 d1 time-travel info qtatie --timestamp=<ISO>` then
    `... time-travel restore qtatie --bookmark=<id>`. Restores are reversible — every
@@ -69,6 +74,13 @@ That happened for real: one group collected three duplicate members.
 13. **Sound plays only on a user gesture, never on load**, stays under ~0.1 gain, and always respects the off switch (`soundOn()`).
 14. **A bill keeps what the user typed** (`unit_amount` + `basis`) and `amount` is the derived per-period total. Always post with `billPeriodAmount(bill, cycle, cycle_day)` — a per-day bill differs between a 28- and a 31-day month.
 15. **Never hard-code the category list in a view.** Use `categoriesOf(group)` / `catOf(group, key)`; an unknown key must fall back to 📦 rather than throw. The server validates against the group's own list and refuses to delete a type still in use.
+16. **Cycles come from `cycleFor(group, date)`**, never `cycleOf` directly: a one-off group (`period = 'once'`, trips/projects) stamps every entry with `fixed_cycle`.
+17. **Foreign-currency expenses** keep `orig_amount`/`orig_currency`/`fx_rate`; `amount` (group currency) is computed on the server with `convertMinor` and is what the ledger uses.
+19. **A group's first month is `groups.start_cycle`** (read it through `startOf(group, bills)`; older rows are NULL). It is chosen at creation (24 back … 3 ahead) and moved only by the `group.start` op: earlier re-posts bills lazily, later soft-deletes bill entries before it and is refused if a typed entry sits there.
+20. **Opening balances are payments with `method = 'opening'`**, dated the last day of the cycle before the start (they move with `group.start`). They can't be edited, only removed. **Pool cash (`poolCash`) and withdrawal limits exclude them** — a debt is not cash.
+21. **Away for a month** lives in `member_away`; bill postings (`ensureBillsPosted`) and the `member.away` op both split bills with `presentIn(members, away, cycle)`. Typed expenses keep their own split.
+22. **Restore** (`entry.restore`, admin) brings back expenses, payments, bills and needs deleted in the last 7 days; the snapshot's `deleted` list is admins-only.
+18. **Receipts, push subscriptions and `app_keys` are not in the SQL backup** (size / credentials). D1 Time Travel covers them for 30 days.
 
 ## Run it
 

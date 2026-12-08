@@ -1,35 +1,49 @@
 // Home (my groups), create-group sheet, join-by-code sheet, settings.
 
-import { S, ACTIONS, render, nav, loadMe, loadSnap, derive, showError, clearLocal } from '../core.js';
+import { S, ACTIONS, render, nav, loadMe, loadSnap, derive, showError, clearLocal, doOp, orderedGroups, moveGroup } from '../core.js';
 import { api } from '../api.js';
 import { t, getLang, setLang } from '../i18n.js';
-import { esc, cat, money, openSheet, toast, KIND_EMOJI, FACES, copyText, confirmSheet, dirOf, catLabel, DEFAULT_CATEGORIES, PALETTE, newCategoryKey, emojiField, bindEmojiFields } from '../ui.js';
-import { toMinor, CURRENCIES, monthlyEquivalent } from '../shared/money.js';
+import { esc, cat, money, openSheet, toast, KIND_EMOJI, FACES, copyText, confirmSheet, dirOf, catLabel, DEFAULT_CATEGORIES, PALETTE, newCategoryKey, emojiField, bindEmojiFields, startOptions, hijriOn, setHijri } from '../ui.js';
+import { toMinor, CURRENCIES, monthlyEquivalent, cycleOf, todayIn, cycleIndex, shiftCycle } from '../shared/money.js';
 import { newTypeSheet } from './forms.js';
 import { COATS, getCoat, setCoat } from '../theme.js';
 import { soundOn, setSound, play } from '../sound.js';
+import { pushState, enablePush, disablePush, testPush } from '../push.js';
 
 // ---------------------------------------------------------------------------
 // Home
 // ---------------------------------------------------------------------------
 
 export function homeView() {
-  const cards = S.groups.map(g => {
+  const all = orderedGroups();
+  // Completed groups (a finished trip or project) sit in their own section below.
+  const list = all.filter(g => !g.closed_at);
+  const done = all.filter(g => g.closed_at);
+  const edit = !!S.homeEdit;
+  const card = (g, i, list) => {
     const d = derive(g.id);
     let status = '<span class="pill soft">…</span>';
-    if (d && d.myRow) {
+    if (g.closed_at) status = `<span class="pill fun">🏁 ${t('completed')}</span>`;
+    else if (d && d.myRow) {
       const r = d.myRow;
       status = r.due ? `<span class="pill bad">${t('st_owes')} ${money(r.due, d.cur)}</span>`
         : r.credit ? `<span class="pill ok">${t('st_credit')} ${money(r.credit, d.cur)}</span>`
         : `<span class="pill ok">✓ ${t('all_clear')}</span>`;
     }
     const badge = d && d.isAdmin && d.approvalsCount ? `<span class="badge" title="${esc(t('pending_n', { n: d.approvalsCount }))}">${d.approvalsCount}</span>` : '';
-    return `<a class="group-card" href="/g/${g.id}" data-link>
-      <span class="g-emoji">${esc(g.emoji)}</span>
+    const inner = `<span class="g-emoji">${esc(g.emoji)}</span>
       <span class="grow"><span class="g-name" dir="${dirOf(g.name)}">${esc(g.name)}</span>
-        <span class="muted small">${t('kind_' + g.kind)}${g.role !== 'member' ? ' · ' + t('role_' + g.role) : ''}</span></span>
-      ${badge}${status}</a>`;
-  }).join('');
+        <span class="muted small">${t('kind_' + g.kind)}${g.role !== 'member' ? ' · ' + t('role_' + g.role) : ''}</span></span>`;
+    if (edit) return `<div class="group-card editing">${inner}
+      <span class="g-tools">
+        <button class="icon-btn sm" data-act="group-up" data-id="${g.id}" aria-label="${esc(t('move_up'))}" ${i === 0 ? 'disabled' : ''}>▲</button>
+        <button class="icon-btn sm" data-act="group-down" data-id="${g.id}" aria-label="${esc(t('move_down'))}" ${i === list.length - 1 ? 'disabled' : ''}>▼</button>
+        ${g.role === 'owner' ? `<button class="icon-btn sm danger" data-act="group-delete" data-id="${g.id}" aria-label="${esc(t('delete_group'))}">🗑️</button>` : ''}
+      </span></div>`;
+    return `<a class="group-card${g.closed_at ? ' closed' : ''}" href="/g/${g.id}" data-link>${inner}${g.closed_at ? '' : badge}${status}</a>`;
+  };
+  const cards = list.map((g, i) => card(g, i, list)).join('');
+  const doneCards = done.map((g, i) => card(g, i, done)).join('');
 
   const pending = S.pendingJoins.map(j => `<div class="group-card dim"><span class="g-emoji">${esc(j.emoji)}</span>
     <span class="grow"><span class="g-name">${esc(j.name)}</span><span class="muted small">${t('waiting_approval')}</span></span></div>`).join('');
@@ -43,16 +57,48 @@ export function homeView() {
       <div class="brand-sm cat-box" data-act="pet-cat" role="button" tabindex="0" aria-label="${esc(t('purr_hint'))}">${cat('happy', 34)}</div><div class="grow"></div>
       <a class="me-btn" href="/settings" data-link aria-label="${esc(t('settings'))}"><span class="av">${esc(S.me.emoji)}</span></a>
     </header>
-    <h1 class="page-title">${t('my_groups')}</h1>
+    <div class="row between"><h1 class="page-title">${t('my_groups')}</h1>
+      ${all.length ? `<button class="btn ghost sm" data-act="home-edit">${edit ? '✓ ' + t('done') : '↕ ' + t('arrange')}</button>` : ''}</div>
     ${S.offline ? `<div class="banner warn">${t('offline')}</div>` : ''}
+    ${!S.me.has_recovery ? `<button class="banner warn block-btn" data-act="recovery-code">🔑 <b>${t('recovery_nudge_t')}</b> — ${t('recovery_create')} ›</button>` : ''}
     ${empty}
     <div class="group-list">${cards}${pending}</div>
+    ${done.length ? `<details class="done-list" ${doneOpen() || edit || !list.length ? 'open' : ''}><summary class="sec-title done-title">🏁 ${t('completed_groups')} · <bdi>${done.length}</bdi></summary><div class="group-list">${doneCards}</div></details>` : ''}
     <div class="row gap wrap">
       <button class="btn primary grow lg" data-act="new-group">＋ ${t('new_group')}</button>
       <button class="btn ghost grow lg" data-act="join-code">🔑 ${t('join_code')}</button>
     </div>
   </main>`;
 }
+
+ACTIONS['home-edit'] = () => { S.homeEdit = !S.homeEdit; render(); };
+
+// Completed groups stay folded away unless this device opened them last time.
+const doneOpen = () => { try { return localStorage.getItem('qtatie:done-open') === '1'; } catch { return false; } };
+document.addEventListener('toggle', e => {
+  if (!e.target.matches?.('details.done-list')) return;
+  try { localStorage.setItem('qtatie:done-open', e.target.open ? '1' : '0'); } catch {}
+}, true);
+ACTIONS['group-up'] = ds => { moveGroup(ds.id, -1); render(); };
+ACTIONS['group-down'] = ds => { moveGroup(ds.id, 1); render(); };
+ACTIONS['group-delete'] = ds => {
+  const g = S.groups.find(x => x.id === ds.id);
+  if (!g) return;
+  openSheet({
+    title: t('delete_group'),
+    body: `<form class="form"><p>${t('type_name_to_delete')}: <b dir="${dirOf(g.name)}">${esc(g.name)}</b></p><input name="confirm" required autocomplete="off">
+      <button class="btn danger block" type="submit">${t('delete_group')}</button></form>`,
+    onSubmit: async form => {
+      const r = await doOp(g.id, 'group.delete', { confirm: form.confirm.value }, { reload: false });
+      if (!r) return false;
+      delete S.snaps[g.id];
+      S.homeEdit = false;
+      await loadMe();
+      render();
+      return true;
+    },
+  });
+};
 
 export async function refreshHome() {
   await loadMe();
@@ -69,8 +115,12 @@ const TEMPLATES = {
   apartment: [['rent', 1, 'period'], ['electricity', 1, 'period', true], ['water', 1, 'period', true], ['internet', 1, 'period']],
   office: [['rent', 1, 'period'], ['internet', 1, 'period'], ['cleaning', 1, 'period'], ['groceries', 1, 'period']],
   family: [['groceries', 1, 'period'], ['electricity', 1, 'period', true], ['internet', 1, 'period']],
+  trip: [],
+  project: [],
   other: [],
 };
+// Trips and projects are one period from start to finish.
+const ONCE_KINDS = new Set(['trip', 'project']);
 
 const EVERY_OPTS = () => [[1, t('monthly')], [3, t('quarterly')], [6, t('half_yearly')], [12, t('yearly')]];
 const BASIS_OPTS = () => [['period', t('per_period')], ['month', t('per_month')], ['day', t('per_day')]];
@@ -119,23 +169,30 @@ ACTIONS['new-group'] = () => {
           <button type="button" data-people="1" aria-label="plus">＋</button></div>
         <small class="muted">${t('people_hint')}</small></div>
 
+      <div class="field" data-period-field><span>${t('period')}</span>
+        <label class="option on"><input type="radio" name="period" value="monthly" checked><span class="grow"><b>📅 ${t('period_monthly')}</b><small class="muted block">${t('period_monthly_s')}</small></span></label>
+        <label class="option"><input type="radio" name="period" value="once"><span class="grow"><b>✈️ ${t('period_once')}</b><small class="muted block">${t('period_once_s')}</small></span></label>
+      </div>
       <div class="field"><span>${t('mode')}</span>
         <label class="option on"><input type="radio" name="mode" value="pool" checked><span class="grow"><b>🏦 ${t('mode_pool')}</b><small class="muted block">${t('mode_pool_s')}</small></span></label>
         <label class="option"><input type="radio" name="mode" value="split"><span class="grow"><b>🤝 ${t('mode_split')}</b><small class="muted block">${t('mode_split_s')}</small></span></label>
       </div>
       <div class="row gap">
-        <label class="field grow"><span>${t('cycle_day')}</span><select name="cycle_day">
+        <label class="field grow" data-monthly-only><span>${t('cycle_day')}</span><select name="cycle_day">
           <option value="1">${t('cycle_1')}</option><option value="27">${t('cycle_27')}</option>
           ${Array.from({ length: 28 }, (_, i) => i + 1).filter(d => d !== 1 && d !== 27).map(d => `<option value="${d}">${d}</option>`).join('')}
         </select></label>
         <label class="field"><span>${t('currency')}</span><select name="currency">${Object.keys(CURRENCIES).map(c => `<option ${c === 'SAR' ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
       </div>
+      <label class="field" data-monthly-only><span>📅 ${t('group_start')}</span>
+        <select name="start_cycle" data-cur="${cycleOf(todayIn(), 1)}">${startOptions(cycleOf(todayIn(), 1), 1, cycleOf(todayIn(), 1))}</select>
+        <small class="muted">${t('group_start_hint')}</small></label>
 
-      <div class="field"><span>${t('starter_bills')}</span>
+      <div class="field" data-monthly-only><span>${t('starter_bills')}</span>
         <div class="bills-box" data-rows>${rows.map(rowHtml).join('')}</div>
         <button type="button" class="btn ghost block sm" data-add-row>${t('add_row')}</button>
       </div>
-      <p class="hint" data-preview></p>
+      <p class="hint" data-preview data-monthly-only></p>
       <button class="btn primary block lg" type="submit">${t('create')} 🐱</button>
     </form>`,
 
@@ -159,12 +216,20 @@ ACTIONS['new-group'] = () => {
         el.querySelector('[data-preview]').innerHTML = each ? `👥 ${t('per_each_month', { a: money(each, currency) })}` : '';
       };
       const redraw = () => { box.innerHTML = rows.map(rowHtml).join(''); preview(); };
+      // One-off groups have no month day and no recurring bills.
+      const setPeriod = p => {
+        el.querySelectorAll('input[name=period]').forEach(x => { x.checked = x.value === p; x.closest('.option').classList.toggle('on', x.checked); });
+        el.querySelectorAll('[data-monthly-only]').forEach(n => n.classList.toggle('hidden', p === 'once'));
+      };
+      const pickMode = m => el.querySelectorAll('input[name=mode]').forEach(x => { x.checked = x.value === m; x.closest('.option').classList.toggle('on', x.checked); });
 
       el.querySelectorAll('[data-kind]').forEach(b => b.onclick = () => {
         kind = b.dataset.kind;
         el.querySelectorAll('[data-kind]').forEach(x => x.classList.toggle('on', x === b));
         rows = TEMPLATES[kind].map(([k, every, basis, variable]) => ({ k, amount: '', every, basis, variable: !!variable }));
         redraw();
+        setPeriod(ONCE_KINDS.has(kind) ? 'once' : 'monthly');
+        if (ONCE_KINDS.has(kind)) pickMode('split');     // a trip: whoever paid is owed
       });
 
       el.querySelectorAll('[data-people]').forEach(b => b.onclick = () => {
@@ -192,6 +257,15 @@ ACTIONS['new-group'] = () => {
       form.addEventListener('change', e => {
         if (e.target.name === 'currency') currency = e.target.value;
         if (e.target.name === 'mode') el.querySelectorAll('input[name=mode]').forEach(x => x.closest('.option').classList.toggle('on', x.checked));
+        if (e.target.name === 'period') setPeriod(e.target.value);
+        // A new month day can move "this month": keep the same offset from it.
+        if (e.target.name === 'cycle_day') {
+          const sel = form.start_cycle;
+          const off = cycleIndex(sel.value) - cycleIndex(sel.dataset.cur || sel.value);
+          const cur = cycleOf(todayIn(), Number(e.target.value));
+          sel.innerHTML = startOptions(cur, Number(e.target.value), shiftCycle(cur, off));
+          sel.dataset.cur = cur;
+        }
         // "New type" inside a row's dropdown: name it, and it joins the list.
         if (e.target.dataset.f === 'k' && e.target.value === '__new') {
           const idx = Number(e.target.closest('[data-row]').dataset.row);
@@ -208,7 +282,8 @@ ACTIONS['new-group'] = () => {
 
     onSubmit: async form => {
       const cur = form.currency.value;
-      const bills = rows.map(r => {
+      const period = form.querySelector('input[name=period]:checked')?.value || 'monthly';
+      const bills = period === 'once' ? [] : rows.map(r => {
         const amount = toMinor(r.amount || '0', cur);
         if (!amount || Number.isNaN(amount)) return null;
         const c = cats.find(x => x.k === r.k);
@@ -219,7 +294,8 @@ ACTIONS['new-group'] = () => {
       try {
         const r = await api.createGroup({
           name: form.name.value, kind, emoji: KIND_EMOJI[kind], currency: cur,
-          cycle_day: Number(form.cycle_day.value), mode: form.mode.value,
+          cycle_day: Number(form.cycle_day.value), mode: form.mode.value, period,
+          start_cycle: period === 'once' ? undefined : form.start_cycle.value,
           members: seats, bills, categories: untouched ? null : cats,
         });
         await loadMe();
@@ -257,6 +333,11 @@ export function settingsView() {
         <label><input type="radio" name="lang" value="en" ${getLang() === 'en' ? 'checked' : ''}><span>English</span></label></div></div>
       <button class="btn primary block" type="submit">${t('save')}</button>
     </form>
+    <section class="card" id="notif-card">
+      <div class="sec-title">🔔 ${t('notif')}</div>
+      <p class="muted small">${t('notif_sub')}</p>
+      <div data-notif><div class="muted">…</div></div>
+    </section>
     <section class="card">
       <div class="sec-title">🐾 ${t('appearance')}</div>
       <div class="field"><span>${t('coat')}</span>
@@ -268,6 +349,8 @@ export function settingsView() {
         <small class="muted">${t('coat_sub')}</small></div>
       <div class="li"><span>🔊</span><span class="grow"><b>${t('sounds')}</b><br><small class="muted">${t('sounds_sub')}</small></span>
         <label class="switch"><input type="checkbox" data-act="toggle-sound" ${soundOn() ? 'checked' : ''}><span></span></label></div>
+      <div class="li"><span>🌙</span><span class="grow"><b>${t('hijri')}</b><br><small class="muted">${t('hijri_sub')}</small></span>
+        <label class="switch"><input type="checkbox" data-act="toggle-hijri" ${hijriOn() ? 'checked' : ''}><span></span></label></div>
     </section>
     <div class="card list">
       <button class="li btn-li" data-act="recovery-code">🔑 <span class="grow"><b>${t('recovery')}</b><br><small class="${me.has_recovery ? 'muted' : 'danger-text'}">${me.has_recovery ? t('recovery_ok') : t('recovery_missing')}</small></span><span class="chev">›</span></button>
@@ -280,7 +363,28 @@ export function settingsView() {
   </main>`;
 }
 
+async function drawNotif() {
+  const box = document.querySelector('[data-notif]');
+  if (!box) return;
+  let st;
+  try { st = await pushState(); } catch { st = 'unsupported'; }
+  box.innerHTML = {
+    on: `<p class="ok-ink">${t('notif_enabled')}</p><div class="row gap"><button class="btn ghost grow" data-act="notif-test">${t('notif_test')}</button><button class="btn ghost grow" data-act="notif-off">${t('notif_off')}</button></div>`,
+    off: `<button class="btn primary block" data-act="notif-on">${t('notif_on')}</button>`,
+    denied: `<p class="hint">${t('notif_denied')}</p>`,
+    'ios-install': `<p class="hint">📲 ${t('notif_ios')}</p>`,
+    unsupported: `<p class="hint">${t('notif_unsupported')}</p>`,
+  }[st];
+}
+ACTIONS['notif-on'] = async () => {
+  try { const st = await enablePush(); if (st === 'on') { toast(t('notif_enabled')); play('chirp'); } } catch (e) { showError(e); }
+  drawNotif();
+};
+ACTIONS['notif-off'] = async () => { try { await disablePush(); toast(t('notif_disabled')); } catch (e) { showError(e); } drawNotif(); };
+ACTIONS['notif-test'] = async () => { try { await testPush(); toast(t('notif_sent')); } catch (e) { showError(e); } };
+
 export function bindSettings() {
+  drawNotif();
   const form = document.getElementById('profile-form');
   if (!form) return;
   bindEmojiFields(form);
@@ -299,6 +403,7 @@ export function bindSettings() {
 
 ACTIONS['pick-coat'] = ds => { setCoat(ds.id); play('chirp'); render(); };
 ACTIONS['toggle-sound'] = (ds, el) => setSound(el.checked);
+ACTIONS['toggle-hijri'] = (ds, el) => { setHijri(el.checked); render(); };
 
 /** Accepts a permanent recovery code or a device-link code — people should
     not have to know which one they were given. */

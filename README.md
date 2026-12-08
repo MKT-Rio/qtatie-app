@@ -39,7 +39,7 @@ Arabic-first, works in English. Installable web app — nothing to download, no 
 ## Running it
 
 ```bash
-npm test                      # money engine (16 checks)
+npm test                      # money engine unit tests
 npm run db:local              # create the local database
 npm run dev                   # http://localhost:8787
 npm run test:api              # full API walk-through, against a running dev server
@@ -58,7 +58,7 @@ Issues and pull requests are welcome — bug reports, translations, and ideas fo
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). Fonts: Rubik, under the SIL Open Font License (`public/fonts/OFL.txt`).
 
 ## How it's built
 
@@ -67,4 +67,4 @@ One money engine (`public/js/shared/money.js`) runs on both the server and the p
 the numbers can never disagree. Money is stored as integer halalas; every group mutation
 goes through a single op dispatcher that decides whether it applies now or waits for an admin.
 
-Status: **v0.1** — live at https://qtatie.m-althawani.workers.dev
+Status: **v0.1.3** — live at https://qtatie.m-althawani.workers.dev

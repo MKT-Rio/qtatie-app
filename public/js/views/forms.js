@@ -4,8 +4,8 @@
 import { S, derive, doOp, who } from '../core.js';
 import { newId } from '../api.js';
 import { t, errText, getLang } from '../i18n.js';
-import { esc, money, openSheet, confirmSheet, toast, inputAmount, catOf, categoriesOf, catLabel, FACES, dirOf, avatar, moneyText, DEFAULT_CATEGORIES, PALETTE, newCategoryKey, BUILT_IN, emojiField, bindEmojiFields } from '../ui.js';
-import { POOL, toMinor, sharesOf, shiftCycle, monthlyEquivalent, minorUnits as minorUnitsOf, CURRENCIES } from '../shared/money.js';
+import { esc, money, openSheet, confirmSheet, toast, inputAmount, catOf, categoriesOf, catLabel, FACES, dirOf, avatar, moneyText, DEFAULT_CATEGORIES, PALETTE, newCategoryKey, BUILT_IN, emojiField, bindEmojiFields, startOptions } from '../ui.js';
+import { POOL, toMinor, sharesOf, shiftCycle, monthlyEquivalent, minorUnits as minorUnitsOf, CURRENCIES, convertMinor, normaliseRate } from '../shared/money.js';
 import { play } from '../sound.js';
 
 const opt = (v, label, sel) => `<option value="${esc(v)}" ${sel ? 'selected' : ''}>${esc(label)}</option>`;
@@ -107,39 +107,85 @@ export function expenseSheet(gid, e = null) {
   const g = d.snap.group;
   const x = e || { title: '', category: 'other', amount: 0, date: g.today, paid_by: g.mode === 'pool' ? POOL : d.snap.me.member_id, note: '' };
   const split = splitWidget(d, e ? e.split : null);
+  // Paid in another currency? Default to the last one this group used on this device.
+  const gcur = d.cur;
+  let lastCur = null;
+  try { lastCur = localStorage.getItem('qtatie:fx-cur:' + gid); } catch {}
+  const startCur = e ? (e.orig_currency || gcur) : (lastCur && CURRENCIES[lastCur] ? lastCur : gcur);
+  const lastRate = c => (e && e.orig_currency === c && e.fx_rate) || d.snap.expenses.find(x => x.orig_currency === c && x.fx_rate)?.fx_rate || '';
+  const startAmount = e && e.orig_currency ? e.orig_amount : x.amount;
   openSheet({
     title: e ? t('edit') : t('add_expense'),
     body: `<form class="form">
       <div class="cat-picker">${categoriesOf(d.snap.group).map(c => `<label class="cat-opt ${c.k === x.category ? 'on' : ''}"><input type="radio" name="category" value="${c.k}" ${c.k === x.category ? 'checked' : ''}><span>${c.emoji}</span><small>${esc(catLabel(c))}</small></label>`).join('')}</div>
       <label class="field"><span>${t('title')}</span><input name="title" required maxlength="80" value="${esc(x.title)}" placeholder="${esc(catOf(d.snap.group, x.category).label)}" ${e ? '' : 'autofocus'}></label>
-      ${amountField(d, 'amount', x.amount)}
+      <div class="row gap">
+        <label class="field grow"><span>${t('amount')}</span>
+          <div class="amount-wrap"><input name="amount" inputmode="decimal" required autocomplete="off" value="${esc(inputAmount(startAmount, startCur))}" placeholder="0" dir="ltr" class="amount-input"></div></label>
+        <label class="field"><span>${t('paid_in')}</span><select name="orig_currency">${Object.keys(CURRENCIES).map(c => `<option ${c === startCur ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
+      </div>
+      <div class="fx-row ${startCur === gcur ? 'hidden' : ''}" data-fx>
+        <label class="field"><span data-fx-label>${t('fx_hint', { f: startCur, g: gcur })}</span>
+          <input name="fx_rate" inputmode="decimal" dir="ltr" autocomplete="off" value="${esc(lastRate(startCur))}" placeholder="0.00"></label>
+        <p class="hint" data-fx-out></p>
+      </div>
       <div class="row gap">
         <label class="field grow"><span>${t('paid_by')}</span>${accountSelect(d, 'paid_by', x.paid_by)}</label>
         <label class="field"><span>${t('date')}</span><input type="date" name="date" required value="${esc(x.date)}"></label>
       </div>
       ${split.html}
       <label class="field"><span>${t('note')} <small class="muted">(${t('optional')})</small></span><input name="note" maxlength="300" value="${esc(x.note || '')}"></label>
+      ${e ? '' : receiptPicker(t('receipt_after_save'))}
       <button class="btn primary block lg" type="submit">${t('save')}</button>
     </form>`,
     onMount: el => {
       const form = el.querySelector('form');
       split.mount(el, form);
+      const fxBox = el.querySelector('[data-fx]');
+      const showFx = () => {
+        const c = form.orig_currency.value;
+        fxBox.classList.toggle('hidden', c === gcur);
+        el.querySelector('[data-fx-label]').textContent = t('fx_hint', { f: c, g: gcur });
+        const conv = groupAmount(form, gcur);
+        el.querySelector('[data-fx-out]').innerHTML = c !== gcur && conv > 0 ? t('fx_result', { a: money(conv, gcur) }) : '';
+      };
+      form.orig_currency.onchange = () => { if (!form.fx_rate.value) form.fx_rate.value = lastRate(form.orig_currency.value); showFx(); };
+      form.amount.addEventListener('input', showFx);
+      form.fx_rate.addEventListener('input', showFx);
+      showFx();
       el.querySelectorAll('input[name=category]').forEach(r => r.onchange = () => {
         el.querySelectorAll('.cat-opt').forEach(o => o.classList.toggle('on', o.querySelector('input').checked));
         form.title.placeholder = catOf(d.snap.group, r.value).label;
       });
     },
     onSubmit: async form => {
-      const amount = readAmount(form, 'amount', d);
-      if (!amount) return false;
+      const c = form.orig_currency.value;
+      let fx = {};
+      let amount;
+      if (c === gcur) {
+        amount = readAmount(form, 'amount', d);
+        if (!amount) return false;
+      } else {
+        const orig = toMinor(form.amount.value, c);
+        if (!(orig > 0)) { toast(errText('amount_invalid'), 'err'); form.amount.focus(); return false; }
+        const rate = normaliseRate(form.fx_rate.value);
+        if (!rate) { toast(errText('fx_rate_invalid'), 'err'); form.fx_rate.focus(); return false; }
+        amount = convertMinor(orig, c, rate, gcur);
+        if (!(amount > 0)) { toast(errText('amount_invalid'), 'err'); return false; }
+        fx = { orig_currency: c, orig_amount: orig, fx_rate: rate };
+      }
+      try { localStorage.setItem('qtatie:fx-cur:' + gid, c); } catch {}
       let sp;
       try { sp = split.read(form, amount); } catch (code) { toast(errText(code), 'err'); return false; }
       const data = {
         title: form.title.value.trim() || catOf(d.snap.group, form.category.value).label,
         category: form.category.value, amount, date: form.date.value, paid_by: form.paid_by.value, split: sp,
-        note: form.note.value.trim() || undefined,
+        note: form.note.value.trim() || undefined, ...fx,
       };
-      const r = e ? await doOp(gid, 'expense.edit', { id: e.id, ...data }) : await doOp(gid, 'expense.add', { id: newId(), ...data });
+      const id = e ? e.id : newId();
+      const photo = !e && form.querySelector('[data-receipt-input]')?.files?.[0];
+      const r = e ? await doOp(gid, 'expense.edit', { id, ...data }) : await doOp(gid, 'expense.add', { id, ...data });
+      if (r && photo) { toast(t('receipt_uploading')); await uploadReceipt(gid, id, photo); }
       return r ? true : false;
     },
   });
@@ -403,6 +449,10 @@ export function groupSettingsSheet(gid) {
     title: t('group_settings'),
     body: `<form class="form">
       <label class="field"><span>${t('group_name')}</span><input name="name" required maxlength="50" value="${esc(g.name)}"></label>
+      <div class="field"><span>${t('period')}</span><div class="seg">
+        <label><input type="radio" name="period" value="monthly" ${g.period !== 'once' ? 'checked' : ''}><span>📅 ${t('period_monthly')}</span></label>
+        <label><input type="radio" name="period" value="once" ${g.period === 'once' ? 'checked' : ''}><span>✈️ ${t('period_once')}</span></label></div>
+        <small class="muted">${g.period === 'once' ? t('period_once_s') : t('period_monthly_s')}</small></div>
       <div class="field"><span>${t('mode')}</span><div class="seg">
         <label><input type="radio" name="mode" value="pool" ${g.mode === 'pool' ? 'checked' : ''}><span>🏦 ${t('mode_pool')}</span></label>
         <label><input type="radio" name="mode" value="split" ${g.mode === 'split' ? 'checked' : ''}><span>🤝 ${t('mode_split')}</span></label></div></div>
@@ -412,6 +462,12 @@ export function groupSettingsSheet(gid) {
         <label><input type="radio" name="approval" value="trust" ${g.approval === 'trust' ? 'checked' : ''}><span>🤝 ${t('approval_trust')}</span></label></div></div>
       <label class="check"><input type="checkbox" name="join_approval" ${g.join_approval ? 'checked' : ''}> ${t('join_approval')}</label>
       <label class="field"><span>${t('cycle_day')}</span><select name="cycle_day">${Array.from({ length: 28 }, (_, i) => i + 1).map(n => opt(n, n === 1 ? t('cycle_1') : n === 27 ? t('cycle_27') : String(n), n === g.cycle_day)).join('')}</select></label>
+      ${g.period === 'once' ? `<div class="field"><span>✈️ ${t('trip_dates')}</span><div class="row gap">
+        <label class="field grow"><small>${t('trip_start')}</small><input type="date" name="trip_start" value="${esc(g.trip_start || '')}"></label>
+        <label class="field grow"><small>${t('trip_end')}</small><input type="date" name="trip_end" value="${esc(g.trip_end || '')}"></label></div></div>` : ''}
+      ${g.period !== 'once' && g.start_cycle ? `<label class="field"><span>📅 ${t('group_start')}</span>
+        <select name="start_cycle">${startOptions(g.current_cycle, g.cycle_day, g.start_cycle, 24, 3)}</select>
+        <small class="muted">${t('group_start_hint')}</small></label>` : ''}
       <button class="btn primary block lg" type="submit">${t('save')}</button>
       <button class="btn ghost block" type="button" data-cats>🏷️ ${t('categories')}</button>
       ${isOwner ? `<button class="btn danger-ghost block" type="button" data-delete>🗑️ ${t('delete_group')}</button>` : ''}
@@ -438,8 +494,17 @@ export function groupSettingsSheet(gid) {
       const r = await doOp(gid, 'group.edit', {
         name: form.name.value, mode: form.mode.value, approval: form.approval.value, join_approval: form.join_approval.checked,
         cycle_day: Number(form.cycle_day.value), treasurer_id: form.treasurer_id.value || null,
+        period: form.querySelector('input[name=period]:checked')?.value || 'monthly',
+        ...(form.trip_start ? { trip_start: form.trip_start.value || null, trip_end: form.trip_end.value || null } : {}),
       });
-      return r ? true : false;
+      if (!r) return false;
+      // Moving the start is its own op: it can post or retire bill months.
+      const sc = form.start_cycle;
+      if (sc && sc.value !== g.start_cycle && g.period !== 'once') {
+        const s = await doOp(gid, 'group.start', { start_cycle: sc.value }, { ok: t('group_start_moved') });
+        if (!s) return false;
+      }
+      return true;
     },
   });
 }
@@ -620,3 +685,59 @@ export function newTypeSheet(existing, onAdd) {
 }
 
 export { sharesOf, moneyText };
+
+
+// ---------------------------------------------------------------------------
+// Foreign amounts and receipt photos
+// ---------------------------------------------------------------------------
+
+/** What the expense form's amount comes to in the group currency (0 if not yet valid). */
+function groupAmount(form, gcur) {
+  const c = form.orig_currency.value;
+  const orig = toMinor(form.amount.value || '', c);
+  if (!(orig > 0)) return 0;
+  if (c === gcur) return orig;
+  const v = convertMinor(orig, c, form.fx_rate.value, gcur);
+  return Number.isFinite(v) ? v : 0;
+}
+
+/** The camera / photo button. The file is read when the form is saved. */
+export function receiptPicker(hint = '') {
+  return `<label class="btn ghost block receipt-pick"><input type="file" accept="image/*" data-receipt-input hidden>
+    <span>${t('add_receipt')}</span></label>${hint ? `<small class="muted block center">${hint}</small>` : ''}`;
+}
+
+const RECEIPT_MAX = 600 * 1024;
+
+/** Phone photos are several MB: shrink to ≤1280 px JPEG before upload. */
+async function shrink(file) {
+  if (!/^image\//.test(file.type)) throw 'image_invalid';
+  const bmp = await createImageBitmap(file).catch(() => { throw 'image_invalid'; });
+  const scale = Math.min(1, 1280 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * scale);
+  c.height = Math.round(bmp.height * scale);
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  for (const q of [0.72, 0.6, 0.45]) {
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', q));
+    if (blob && blob.size <= RECEIPT_MAX) return blob;
+  }
+  throw 'image_too_large';
+}
+
+const toBase64 = blob => new Promise((res, rej) => {
+  const r = new FileReader();
+  r.onload = () => res(String(r.result).split(',')[1]);
+  r.onerror = rej;
+  r.readAsDataURL(blob);
+});
+
+export async function uploadReceipt(gid, expenseId, file) {
+  try {
+    const blob = await shrink(file);
+    return await doOp(gid, 'receipt.add', { id: newId(), expense_id: expenseId, mime: 'image/jpeg', data: await toBase64(blob) }, { silent: true });
+  } catch (code) {
+    if (typeof code === 'string') toast(errText(code), 'err');
+    return null;
+  }
+}
