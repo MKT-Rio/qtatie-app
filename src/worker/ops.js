@@ -4,13 +4,17 @@
 // an admin approves, the stored payload is re-validated against the current
 // state and applied exactly as if the admin had made it.
 
-import { json, bad, forbidden, notFound, newId, humanCode, token, now, str, emoji, oneOf, int, ymd, cycleKey, url, sha256, ID_RE } from './util.js';
+import { json, bad, forbidden, notFound, newId, humanCode, token, now, str, emoji, oneOf, int, ymd, cycleKey, url, ID_RE } from './util.js';
 import { loadCtx, billExpenseStmt, currentCycle, catKeys, checkStart, startOf, presentIn } from './groups.js';
 import { POOL, CURRENCIES, cycleOf, cycleFor, convertMinor, normaliseRate, todayIn, shiftCycle, resolveSplit, validateSplit, isAmount, billDueIn, cycleIndex, billPeriodAmount, isWithdrawal, withdrawable, cycleRange } from '../../public/js/shared/money.js';
 import { normaliseCategories, categoriesOf } from '../../public/js/shared/categories.js';
 import { notifyUsers, pushText, fmtMoney } from './push.js';
 
 export const RECEIPT_MAX = 600 * 1024;   // bytes, after the browser has compressed the photo
+// Photo space: an allowance per group, and a stop below D1's size limit
+// (500 MB on the free plan). Raise DB_PHOTO_STOP on a larger plan.
+export const GROUP_PHOTO_BYTES = 100 * 1024 * 1024;
+export const DB_PHOTO_STOP = 400 * 1024 * 1024;
 
 const parse = s => { try { return JSON.parse(s); } catch { return null; } };
 
@@ -46,7 +50,16 @@ function splitFor(ctx, amount, raw) {
   }
   const err = validateSplit(amount, split, ctx.members.map(m => m.id));
   if (err) throw bad(err);
-  return split;
+  return split.mode === 'exact' ? { mode: 'exact', a: split.a } : { mode: 'shares', w: split.w };
+}
+
+/** The file's first bytes must match the type it claims (JPEG, PNG or WebP). */
+export function looksLike(b, mime) {
+  const at = (i, ...v) => v.every((x, k) => b[i + k] === x);
+  if (mime === 'image/jpeg') return at(0, 0xFF, 0xD8, 0xFF);
+  if (mime === 'image/png') return at(0, 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A);
+  if (mime === 'image/webp') return at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50);
+  return false;
 }
 
 async function row(ctx, table, id) {
@@ -168,7 +181,12 @@ const OPS = {
   // --- Payments ("I paid") --------------------------------------------------
   'payment.add': {
     role: 'member', approval: true,
-    validate: (ctx, d) => ({ id: clientId(d.id), ...paymentFields(ctx, d) }),
+    validate: async (ctx, d) => {
+      const p = { id: clientId(d.id), ...paymentFields(ctx, d) };
+      // Pool → member is a withdrawal, so the withdrawal limit applies.
+      if (!ctx.isAdmin && isWithdrawal(p)) await checkWithdrawal(ctx, p.to_id, p.amount);
+      return p;
+    },
     apply: (ctx, p, actor) => {
       const t = now();
       return {
@@ -418,36 +436,26 @@ const OPS = {
       if (!m) throw notFound('member_not_found');
       if (m.role === 'owner') throw forbidden('owner_cannot_leave');
       if (m.role === 'admin' && ctx.me.role !== 'owner') throw forbidden('only_owner_removes_admin');
-      return { id: m.id, name: m.name };
+      return { id: m.id, name: m.name, linked: !!m.user_id };
     },
-    apply: (ctx, p) => ({
-      stmts: [ctx.db.prepare(`UPDATE members SET status='left', left_at=?, role='member' WHERE id=?`).bind(now(), p.id)],
-      log: { name: p.name },
-    }),
+    apply: (ctx, p) => {
+      const stmts = [ctx.db.prepare(`UPDATE members SET status='left', left_at=?, role='member' WHERE id=?`).bind(now(), p.id)];
+      // Groups that don't ask for approval get a fresh invite link.
+      if (!ctx.group.join_approval && p.linked) stmts.push(ctx.db.prepare('UPDATE groups SET invite_code=? WHERE id=?').bind(humanCode(8), ctx.group.id));
+      return { stmts, log: { name: p.name } };
+    },
   },
-  // Hand a member a way into their own account: a single-use link, good for an
-  // hour. Never exposes anyone's permanent code — not even to an admin.
+  // Help a member who is locked out: returns the group's invite link. They pick
+  // their name from the list and an admin approves.
   'member.signin_link': {
     role: 'admin',
     validate: (ctx, d) => {
       const m = ctx.members.find(x => x.id === d.id && x.status === 'active');
       if (!m) throw notFound('member_not_found');
-      return { id: m.id, name: m.name, user_id: m.user_id || null };
+      if (m.role === 'owner') throw forbidden('claim_owner');
+      return { id: m.id, name: m.name };
     },
-    apply: async (ctx, p) => {
-      // Nobody has claimed this seat yet — the invite link is the way in.
-      if (!p.user_id) return { stmts: [], log: { name: p.name, invite: true }, result: { invite_code: ctx.group.invite_code, member_id: p.id } };
-      const code = humanCode(8);
-      const t = now();
-      return {
-        stmts: [
-          ctx.db.prepare('DELETE FROM link_codes WHERE user_id = ? OR expires_at < ?').bind(p.user_id, t),
-          ctx.db.prepare('INSERT INTO link_codes (code_hash, user_id, expires_at) VALUES (?,?,?)').bind(await sha256(code), p.user_id, t + 3600000),
-        ],
-        log: { name: p.name },            // the code itself is never written to the log
-        result: { code, expires_at: t + 3600000 },
-      };
-    },
+    apply: (ctx, p) => ({ stmts: [], log: { name: p.name, invite: true }, result: { invite_code: ctx.group.invite_code, member_id: p.id } }),
   },
   'member.restore': {
     role: 'admin',
@@ -475,7 +483,13 @@ const OPS = {
       const j = await ctx.db.prepare(`SELECT * FROM join_requests WHERE id=? AND group_id=? AND status='pending'`).bind(String(d.id), ctx.group.id).first();
       if (!j) throw notFound('join_not_found');
       if (ctx.members.some(m => m.user_id === j.user_id && m.status === 'active')) throw bad('already_member');
-      if (j.claim_id && !ctx.members.some(m => m.id === j.claim_id && m.status === 'active')) throw bad('claim_invalid');
+      if (j.claim_id) {
+        // The owner's seat can't be claimed; an admin's needs the owner's approval.
+        const seat = ctx.members.find(m => m.id === j.claim_id && m.status === 'active');
+        if (!seat) throw bad('claim_invalid');
+        if (seat.role === 'owner') throw forbidden('claim_owner');
+        if (seat.role === 'admin' && ctx.me.role !== 'owner') throw forbidden('claim_admin');
+      }
       return { id: j.id, user_id: j.user_id, name: j.name, emoji: j.emoji, claim_id: j.claim_id, member_id: j.claim_id || newId() };
     },
     apply: (ctx, p, actor) => {
@@ -772,8 +786,11 @@ const OPS = {
       if (typeof d.data !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(d.data)) throw bad('image_invalid');
       const bytes = Uint8Array.from(atob(d.data), c => c.charCodeAt(0));
       if (bytes.length < 100 || bytes.length > RECEIPT_MAX) throw bad('image_too_large');
+      if (!looksLike(bytes, mime)) throw bad('image_invalid');
       const n = await ctx.db.prepare('SELECT COUNT(*) AS n FROM receipts WHERE expense_id=? AND group_id=? AND deleted_at IS NULL').bind(expenseId, ctx.group.id).first();
       if (n.n >= 4) throw bad('too_many_receipts');
+      const used = await ctx.db.prepare('SELECT COALESCE(SUM(size), 0) AS b FROM receipts WHERE group_id=?').bind(ctx.group.id).all();
+      if (used.results[0].b + bytes.length > GROUP_PHOTO_BYTES || (used.meta?.size_after || 0) > DB_PHOTO_STOP) throw bad('receipts_full');
       return { id: clientId(d.id), expense_id: expenseId, mime, bytes };
     },
     apply: (ctx, p, actor) => ({
@@ -988,7 +1005,7 @@ function later(exec, p) {
 
 export async function runOp(env, request, gid, body, exec) {
   const ctx = await loadCtx(env, request, gid);
-  const def = OPS[body.op];
+  const def = typeof body.op === 'string' && Object.hasOwn(OPS, body.op) ? OPS[body.op] : null;
   if (!def) throw bad('op_unknown');
   const data = body.data && typeof body.data === 'object' ? body.data : {};
   if (RANK[ctx.me.role] < RANK[def.role]) throw forbidden('admin_only');

@@ -53,6 +53,9 @@ That happened for real: one group collected three duplicate members.
 - **Permanent code** — `users.recovery_hash` (12 chars, hashed, rotatable). Issued by
   `POST /api/me/recovery`; `POST /api/recover` signs in with it from any browser, repeatedly.
 - **Device-link code** — 8 chars, single use, valid one hour.
+- **Helping a locked-out member** — `member.signin_link` returns the group's invite link; the
+  member claims their seat and an admin approves. The owner's seat can't be claimed, and only
+  the owner approves a claim on an admin's.
 - The sign-in sheet takes either, and forgives case, spaces and dashes.
 - Settings shows a red warning until a permanent code exists; logging out without one warns.
 - Never let a locked-out person "just sign up again" — that is how duplicates are born.

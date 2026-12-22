@@ -259,7 +259,7 @@ async function groupByCode(env, code) {
 export async function joinPreview(env, request, code, session) {
   const g = await groupByCode(env, code);
   const { results: members } = await env.DB.prepare(
-    `SELECT id, name, emoji, user_id FROM members WHERE group_id = ? AND status = 'active' ORDER BY joined_at`
+    `SELECT id, name, emoji, user_id, role FROM members WHERE group_id = ? AND status = 'active' ORDER BY joined_at`
   ).bind(g.id).all();
   let state = null;
   if (session) {
@@ -271,8 +271,9 @@ export async function joinPreview(env, request, code, session) {
   }
   return json({
     group: { id: g.id, name: g.name, emoji: g.emoji, kind: g.kind, members: members.length, join_approval: !!g.join_approval, closed: !!g.closed_at },
-    // Names only — enough for "I'm already on the list as …".
-    claimable: members.map(m => ({ id: m.id, name: m.name, emoji: m.emoji, linked: !!m.user_id })),
+    // Names only — enough for "I'm already on the list as …". The owner's seat
+    // can't be claimed: owners get back in with their permanent code.
+    claimable: members.filter(m => m.role !== 'owner').map(m => ({ id: m.id, name: m.name, emoji: m.emoji, linked: !!m.user_id })),
     state,
   });
 }
@@ -289,8 +290,9 @@ export async function joinGroup(env, request, code, exec) {
 
   let claimId = null;
   if (body.claim_id) {
-    const m = await env.DB.prepare(`SELECT id FROM members WHERE id = ? AND group_id = ? AND status = 'active'`).bind(String(body.claim_id), g.id).first();
+    const m = await env.DB.prepare(`SELECT id, role FROM members WHERE id = ? AND group_id = ? AND status = 'active'`).bind(String(body.claim_id), g.id).first();
     if (!m) throw bad('claim_invalid');
+    if (m.role === 'owner') throw bad('claim_owner');
     claimId = m.id;
   }
   const { n } = await env.DB.prepare(`SELECT COUNT(*) AS n FROM members WHERE group_id = ? AND status = 'active'`).bind(g.id).first();

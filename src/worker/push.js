@@ -13,6 +13,8 @@ import { CURRENCIES } from '../../public/js/shared/money.js';
 const enc = new TextEncoder();
 const SUBJECT = 'https://qtatie.pages.dev';
 const MAX_FAILS = 3;                 // after this many hard failures a subscription is skipped
+const MAX_DEVICES = 10;              // live subscriptions per person; the oldest beyond this are retired
+const SEND_TIMEOUT = 8000;           // ms to wait for one push service
 
 export const b64u = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 export const unb64u = s => Uint8Array.from(atob(String(s).replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((String(s).length + 3) % 4)), c => c.charCodeAt(0));
@@ -92,6 +94,8 @@ async function send(env, sub, payload) {
       Urgency: 'normal',
     },
     body,
+    redirect: 'manual',
+    signal: AbortSignal.timeout(SEND_TIMEOUT),
   });
   return res.status;
 }
@@ -131,6 +135,7 @@ export async function notifyUsers(env, userIds, groupId, key, build) {
         else await env.DB.prepare('UPDATE push_subs SET fails=fails+1 WHERE id=?').bind(s.id).run();
       } catch (e) {
         console.error('push failed', e && e.message);
+        await env.DB.prepare('UPDATE push_subs SET fails=fails+1 WHERE id=?').bind(s.id).run();
       }
     }
   }
@@ -201,10 +206,16 @@ export async function subscribe(env, request) {
     await crypto.subtle.importKey('raw', unb64u(p256dh), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
   } catch { throw bad('keys_invalid'); }
   const id = await sha256(endpoint);
-  await env.DB.prepare(
-    `INSERT INTO push_subs (id, user_id, endpoint, p256dh, auth, created_at) VALUES (?,?,?,?,?,?)
-     ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id, p256dh=excluded.p256dh, auth=excluded.auth, fails=0`
-  ).bind(id, user.id, endpoint, p256dh, auth, now()).run();
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO push_subs (id, user_id, endpoint, p256dh, auth, created_at) VALUES (?,?,?,?,?,?)
+       ON CONFLICT(id) DO UPDATE SET user_id=excluded.user_id, p256dh=excluded.p256dh, auth=excluded.auth, created_at=excluded.created_at, fails=0`
+    ).bind(id, user.id, endpoint, p256dh, auth, now()),
+    env.DB.prepare(
+      `UPDATE push_subs SET fails=? WHERE user_id=? AND fails < ? AND id NOT IN
+        (SELECT id FROM push_subs WHERE user_id=? AND fails < ? ORDER BY created_at DESC, rowid DESC LIMIT ?)`
+    ).bind(MAX_FAILS, user.id, MAX_FAILS, user.id, MAX_FAILS, MAX_DEVICES),
+  ]);
   return json({ ok: true });
 }
 

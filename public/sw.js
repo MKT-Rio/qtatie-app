@@ -2,7 +2,7 @@
 // drop the old cache. API calls are never cached here — the app keeps its own
 // last-known snapshot in localStorage for offline reading.
 
-const VERSION = 'qtatie-v22';
+const VERSION = 'qtatie-v24';
 const SHELL = [
   '/js/safe-area.js', '/js/sound.js', '/js/theme.js', '/js/shared/categories.js',
   '/', '/css/app.css', '/js/app.js', '/js/core.js', '/js/api.js', '/js/i18n.js', '/js/ui.js',

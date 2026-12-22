@@ -19,10 +19,14 @@ export const PALETTE = ['#6366F1', '#F59E0B', '#0EA5E9', '#8B5CF6', '#14B8A6', '
 export const BUILT_IN = new Set(DEFAULT_CATEGORIES.map(c => c.k));
 export const CUSTOM_KEY = /^c_[0-9a-z]{6,12}$/;
 
+// A type's emoji must be an emoji; anything else shows as 📦.
+const EMOJI = /^(?:[0-9#*]\uFE0F?\u20E3|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\p{Regional_Indicator}|[\u200D\uFE0F])+$/u;
+const emojiOr = v => (typeof v === 'string' && v.length <= 24 && EMOJI.test(v) ? v : '📦');
+
 /** A group's list — its own if it has one, the built-ins otherwise. */
 export function categoriesOf(group) {
   const list = group && group.categories;
-  return Array.isArray(list) && list.length ? list : DEFAULT_CATEGORIES;
+  return Array.isArray(list) && list.length ? list.map(c => ({ ...c, emoji: emojiOr(c.emoji) })) : DEFAULT_CATEGORIES;
 }
 
 export function catMeta(group, key) {
@@ -40,7 +44,7 @@ export function normaliseCategories(list) {
     if (!BUILT_IN.has(k) && !CUSTOM_KEY.test(k)) continue;
     if (seen.has(k)) continue;
     seen.add(k);
-    const c = { k, emoji: typeof raw.emoji === 'string' ? raw.emoji.slice(0, 8) : '📦', color: PALETTE.includes(raw.color) ? raw.color : PALETTE[out.length % PALETTE.length] };
+    const c = { k, emoji: emojiOr(raw.emoji), color: PALETTE.includes(raw.color) ? raw.color : PALETTE[out.length % PALETTE.length] };
     if (!BUILT_IN.has(k)) c.label = String(raw.label || '').slice(0, 30).trim() || '—';
     out.push(c);
   }
