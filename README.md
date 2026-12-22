@@ -67,4 +67,4 @@ One money engine (`public/js/shared/money.js`) runs on both the server and the p
 the numbers can never disagree. Money is stored as integer halalas; every group mutation
 goes through a single op dispatcher that decides whether it applies now or waits for an admin.
 
-Status: **v0.1.3** — live at https://qtatie.pages.dev
+Status: **v0.1.4** — live at https://qtatie.pages.dev
