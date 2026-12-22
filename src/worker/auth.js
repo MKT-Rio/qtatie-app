@@ -186,11 +186,12 @@ export async function deleteMe(env, request) {
     else stmts.push(env.DB.prepare('UPDATE groups SET deleted_at = ? WHERE id = ?').bind(now(), group_id));
   }
   stmts.push(
-    env.DB.prepare(`UPDATE members SET user_id = NULL, role = CASE role WHEN 'owner' THEN 'member' ELSE role END WHERE user_id = ?`).bind(user.id),
+    env.DB.prepare(`UPDATE members SET user_id = NULL, role = 'member' WHERE user_id = ?`).bind(user.id),
     env.DB.prepare(`DELETE FROM join_requests WHERE user_id = ?`).bind(user.id),
     env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id),
     env.DB.prepare('DELETE FROM link_codes WHERE user_id = ?').bind(user.id),
-    env.DB.prepare(`UPDATE users SET name = '—', emoji = '👤', deleted_at = ? WHERE id = ?`).bind(now(), user.id),
+    env.DB.prepare('DELETE FROM push_subs WHERE user_id = ?').bind(user.id),
+    env.DB.prepare(`UPDATE users SET name = '—', emoji = '👤', recovery_hash = NULL, deleted_at = ? WHERE id = ?`).bind(now(), user.id),
   );
   await env.DB.batch(stmts);
   return json({ ok: true }, 200, { 'Set-Cookie': sessionCookie('', 0) });

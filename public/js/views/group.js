@@ -427,7 +427,7 @@ ACTIONS['member-card'] = ds => {
         ${admin && m.id !== d.snap.me.member_id ? `<button class="btn ghost block" data-record>💸 ${t('record_received')}</button>` : ''}
         ${admin && r.status === 'none' && d.summary.total ? `<button class="btn ghost block" data-include>➕ ${t('include_in_month')}</button>` : ''}
         ${admin && !d.once && m.status === 'active' ? `<button class="btn ghost block" data-away>${isAway(d, m.id) ? `↩︎ ${t('away_back')}` : `🏖️ ${t('away_set')}`}<small class="muted block">${esc(fcycle(d.cycle, d.snap.group.cycle_day))}</small></button>` : ''}
-        ${admin ? `<button class="btn ghost block" data-signin>🔑 ${t('send_signin')}</button>` : ''}
+        ${admin && m.role !== 'owner' && m.id !== d.snap.me.member_id ? `<button class="btn ghost block" data-signin>🔑 ${t('send_signin')}</button>` : ''}
         ${admin ? `<button class="btn ghost block" data-edit>✏️ ${t('edit')}</button>` : ''}
       </div>`,
     onMount: (el, close) => {
@@ -452,8 +452,8 @@ ACTIONS['member-card'] = ds => {
         const r = await doOp(gid, 'member.signin_link', { id: m.id }, { silent: true });
         if (!r) return;
         close();
-        const url = r.invite_code ? `${location.origin}/j/${r.invite_code}` : `${location.origin}/l/${r.code}`;
-        const note = r.invite_code ? t('signin_link_invite', { x: m.name }) : t('signin_link_sub', { x: m.name });
+        const url = inviteUrl(r.invite_code);
+        const note = t(m.linked ? 'signin_link_sub' : 'signin_link_invite', { x: m.name });
         openSheet({
           title: t('signin_link_title', { x: m.name }),
           body: `<p class="hint">⚠️ ${esc(note)}</p>

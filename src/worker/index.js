@@ -66,7 +66,10 @@ async function route(request, env, exec) {
   }
 
   if (path === '/api/push/key' && method === 'GET') return pushKey(env);
-  if (path === '/api/push/subscribe' && method === 'POST') return subscribe(env, request);
+  if (path === '/api/push/subscribe' && method === 'POST') {
+    if (await limited(env, 'psub:' + ip)) throw new HttpError(429, 'rate_limited');
+    return subscribe(env, request);
+  }
   if (path === '/api/push/unsubscribe' && method === 'POST') return unsubscribe(env, request);
   if (path === '/api/push/test' && method === 'POST') {
     if (await limited(env, 'ptest:' + ip)) throw new HttpError(429, 'rate_limited');
@@ -76,8 +79,13 @@ async function route(request, env, exec) {
   if (path === '/api/groups' && method === 'POST') return createGroup(env, request);
   if ((m = path.match(/^\/api\/groups\/([0-9a-z]{16})$/)) && method === 'GET') return getSnapshot(env, request, m[1]);
   if ((m = path.match(/^\/api\/groups\/([0-9a-z]{16})\/rev$/)) && method === 'GET') return getRev(env, request, m[1]);
-  // Ops carry a receipt photo at most (base64 ≈ 4/3 of the bytes).
-  if ((m = path.match(/^\/api\/groups\/([0-9a-z]{16})\/op$/)) && method === 'POST') return runOp(env, request, m[1], await readJson(request, Math.ceil(RECEIPT_MAX * 1.4) + 4096), exec);
+  // Only a receipt photo may be large (base64 ≈ 4/3 of the bytes); every other op is small.
+  if ((m = path.match(/^\/api\/groups\/([0-9a-z]{16})\/op$/)) && method === 'POST') {
+    const big = Math.ceil(RECEIPT_MAX * 1.4) + 4096;
+    const body = await readJson(request, big, b => (b.op === 'receipt.add' ? big : 64 * 1024));
+    if (body.op === 'receipt.add' && await limited(env, 'receipt:' + ip)) throw new HttpError(429, 'rate_limited');
+    return runOp(env, request, m[1], body, exec);
+  }
   if ((m = path.match(/^\/api\/groups\/([0-9a-z]{16})\/receipts\/([0-9a-z]{16})$/)) && method === 'GET') return getReceipt(env, request, m[1], m[2]);
   if ((m = path.match(/^\/api\/groups\/([0-9a-z]{16})\/export\.csv$/)) && method === 'GET') return exportCsv(env, request, m[1]);
 

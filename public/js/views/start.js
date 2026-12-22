@@ -3,7 +3,7 @@
 import { S, ACTIONS, render, nav, loadMe, loadSnap, showError } from '../core.js';
 import { api } from '../api.js';
 import { t, getLang, setLang, errText } from '../i18n.js';
-import { esc, cat, FACES, KIND_EMOJI, money, fcycle, fdate, toast, dirOf, catOf, emojiField, bindEmojiFields } from '../ui.js';
+import { esc, cat, confirmSheet, FACES, KIND_EMOJI, money, fcycle, fdate, toast, dirOf, catOf, emojiField, bindEmojiFields } from '../ui.js';
 
 let pickedFace = FACES[0];
 let joinInfo = null;      // preview for /j/CODE
@@ -147,6 +147,11 @@ export function signinView() {
 export async function doSignin() {
   signinError = null;
   const { code, kind } = S.route.params;
+  // Already signed in: ask before switching accounts.
+  if (S.me && !(await confirmSheet(t('signin_switch', { x: S.me.name }), { danger: true, ok: t('sign_in_btn') }))) {
+    nav('/', { replace: true });
+    return;
+  }
   try {
     if (kind === 'recover') await api.recover(code);
     else await api.link(code);

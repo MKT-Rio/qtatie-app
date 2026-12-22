@@ -112,6 +112,9 @@ await step('receipt photos: attach, view (members only), limit, remove', async (
   assert.equal((await stranger.req('GET', `/api/groups/${gid}/receipts/${add.data.id}`, undefined, true)).status, 404);
   assert.equal((await A.op(gid, 'receipt.add', { expense_id: e.id, mime: 'image/gif', data: JPEG })).data.error, 'mime_invalid');
   assert.equal((await A.op(gid, 'receipt.add', { expense_id: e.id, mime: 'image/jpeg', data: BIG })).data.error, 'image_too_large');
+  // The bytes must be the image type they claim.
+  const OTHER = btoa('this is a text file '.repeat(10));
+  assert.equal((await A.op(gid, 'receipt.add', { expense_id: e.id, mime: 'image/png', data: OTHER })).data.error, 'image_invalid');
   for (let i = 0; i < 3; i++) await A.op(gid, 'receipt.add', { expense_id: e.id, mime: 'image/jpeg', data: JPEG });
   assert.equal((await A.op(gid, 'receipt.add', { expense_id: e.id, mime: 'image/jpeg', data: JPEG })).data.error, 'too_many_receipts');
   // Fahad can't delete MKT's photo; MKT can.

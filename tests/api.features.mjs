@@ -220,27 +220,15 @@ await step('an admin can rename anyone, and their own profile edit no longer ove
   assert.equal(s.members.find(m => m.id === mem.id).name, 'خالد الغرفة 2', 'admin name wins in this group');
 });
 
-await step('an admin can hand a member a one-hour sign-in link', async () => {
+await step('an admin can help a member back in, but never into their account', async () => {
   const s = await A.snap(gid);
-  const linked = s.members.find(m => m.linked && m.id !== s.me.member_id);
-  const r = await A.op(gid, 'member.signin_link', { id: linked.id });
-  assert.equal(r.status, 200);
-  assert.match(r.data.code, /^[2-9A-HJ-NP-Z]{8}$/);
-
-  // It signs that person in — and only once.
-  const phone = new Client();
-  assert.equal((await phone.post('/api/link', { code: r.data.code })).status, 200);
-  assert.equal((await phone.get('/api/me')).data.groups.some(x => x.id === gid), true);
-  assert.equal((await new Client().post('/api/link', { code: r.data.code })).status, 400, 'single use');
-
-  // A seat nobody has claimed gets the invite link instead of a code.
-  const seat = s.members.find(m => !m.linked);
-  const r2 = await A.op(gid, 'member.signin_link', { id: seat.id });
-  assert.equal(r2.data.invite_code, s.group.invite_code);
-  assert.equal(r2.data.code, undefined, 'no code for an unclaimed seat');
-
-  // Members cannot hand out sign-in links.
-  assert.equal((await phone.op(gid, 'member.signin_link', { id: linked.id })).status, 403);
+  // Linked or not, the answer is the invite link.
+  for (const seat of [s.members.find(m => m.linked && m.role === 'member'), s.members.find(m => !m.linked)]) {
+    const r = await A.op(gid, 'member.signin_link', { id: seat.id });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.invite_code, s.group.invite_code);
+    assert.equal(r.data.code, undefined);
+  }
 });
 
 
